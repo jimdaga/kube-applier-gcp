@@ -1,0 +1,577 @@
+package statuscache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clocktesting "k8s.io/utils/clock/testing"
+
+	"github.com/openshift-online/kube-applier-gcp/internal/database"
+	"github.com/openshift-online/kube-applier-gcp/internal/database/listertesting"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics/metricstest"
+	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
+)
+
+// --- Status Cache Tests ---
+
+var (
+	base = time.Unix(1_000_000, 0)
+	t1   = base.Add(1 * time.Second)
+	t2   = base.Add(2 * time.Second)
+	t3   = base.Add(3 * time.Second)
+)
+
+// faultyCRUD is a database.ResourceCRUD whose per-method results are scripted by
+// the test, so error paths and out-of-order UpdateTimes can be produced.
+type faultyCRUD[T any] struct {
+	mu sync.Mutex
+
+	getObj     *T
+	getErr     error
+	listObjs   []*T
+	listErr    error
+	createObj  *T
+	createErr  error
+	replaceObj *T
+	replaceErr error
+	deleteErr  error
+}
+
+var _ database.ResourceCRUD[kubeapplier.ApplyDesire] = (*faultyCRUD[kubeapplier.ApplyDesire])(nil)
+
+func (f *faultyCRUD[T]) Get(context.Context, string) (*T, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getObj, f.getErr
+}
+
+func (f *faultyCRUD[T]) List(context.Context) ([]*T, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listObjs, f.listErr
+}
+
+func (f *faultyCRUD[T]) Create(context.Context, *T) (*T, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.createObj, f.createErr
+}
+
+func (f *faultyCRUD[T]) Replace(context.Context, *T) (*T, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.replaceObj, f.replaceErr
+}
+
+func (f *faultyCRUD[T]) Delete(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteErr
+}
+
+func succeeded() metav1.Condition {
+	return metav1.Condition{
+		Type: kubeapplier.ConditionTypeSuccessful, Status: metav1.ConditionTrue,
+		Reason: kubeapplier.ConditionReasonNoErrors,
+	}
+}
+
+func failed() metav1.Condition {
+	return metav1.Condition{
+		Type: kubeapplier.ConditionTypeSuccessful, Status: metav1.ConditionFalse,
+		Reason: kubeapplier.ConditionReasonKubeAPIError,
+	}
+}
+
+func degradedTrue() metav1.Condition {
+	return metav1.Condition{
+		Type: kubeapplier.ConditionTypeDegraded, Status: metav1.ConditionTrue,
+		Reason: kubeapplier.ConditionReasonFailed,
+	}
+}
+
+// applyStatus builds an ApplyDesire status document.
+func applyStatus(id string, updated, observed time.Time, conds ...metav1.Condition) *kubeapplier.ApplyDesire {
+	d := &kubeapplier.ApplyDesire{}
+	d.SetDocumentID(id)
+	d.SetUpdateTime(updated)
+	d.Status.ObservedDesireUpdateTime = observed
+	d.Status.Conditions = conds
+	return d
+}
+
+func newApplyCache(
+	inner database.ResourceCRUD[kubeapplier.ApplyDesire],
+) *CRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire] {
+	return NewCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire](
+		inner, metrics.DesireTypeApply,
+		func(d *kubeapplier.ApplyDesire) ([]metav1.Condition, time.Time) {
+			return d.Status.Conditions, d.Status.ObservedDesireUpdateTime
+		})
+}
+
+// wantSummary fails the test unless Lookup of id returns exactly want.
+func wantSummary(
+	t *testing.T, c metrics.StatusSource, id string, want metrics.StatusSummary,
+) {
+	t.Helper()
+	got, ok := c.Lookup(id)
+	if !ok {
+		t.Fatalf("Lookup(%q) found no entry, want %+v", id, want)
+	}
+	if !got.ObservedDesireUpdateTime.Equal(want.ObservedDesireUpdateTime) || got.State != want.State {
+		t.Fatalf("Lookup(%q) = %+v, want %+v", id, got, want)
+	}
+}
+
+func wantAbsent(t *testing.T, c metrics.StatusSource, id string) {
+	t.Helper()
+	if got, ok := c.Lookup(id); ok {
+		t.Fatalf("Lookup(%q) = %+v, want no entry", id, got)
+	}
+}
+
+func TestStatusCache_GetUpserts(t *testing.T) {
+	ctx := context.Background()
+	inner := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
+	if _, err := inner.Create(ctx, applyStatus("a", time.Time{}, t1, succeeded())); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	c := newApplyCache(inner)
+	wantAbsent(t, c, "a")
+
+	if _, err := c.Get(ctx, "a"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+}
+
+func TestStatusCache_GetNotFoundRemoves(t *testing.T) {
+	ctx := context.Background()
+	inner := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
+	c := newApplyCache(inner)
+	if _, err := c.Create(ctx, applyStatus("a", time.Time{}, t1, succeeded())); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+
+	// The document disappears behind the cache's back, as a cleaner would do.
+	if err := inner.Delete(ctx, "a"); err != nil {
+		t.Fatalf("inner delete: %v", err)
+	}
+	if _, err := c.Get(ctx, "a"); !database.IsNotFoundError(err) {
+		t.Fatalf("Get error = %v, want NotFound", err)
+	}
+	wantAbsent(t, c, "a")
+}
+
+func TestStatusCache_GetOtherErrorKeeps(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	if _, err := c.Create(ctx, applyStatus("a", t1, t1, succeeded())); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	inner.getErr = status.Error(codes.Unavailable, "backend down")
+	if _, err := c.Get(ctx, "a"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Get error = %v, want Unavailable", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+}
+
+func TestStatusCache_CreateReplaceUpsertReturned(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		createObj:  applyStatus("a", t1, t1, failed()),
+		replaceObj: applyStatus("a", t2, t2, succeeded()),
+	}
+	c := newApplyCache(inner)
+
+	// The input claims an UpdateTime and conditions that differ from what the
+	// store returned; only the returned object may drive the summary.
+	if _, err := c.Create(ctx, applyStatus("a", t3, t3, succeeded())); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateFailing})
+	if got := c.entries["a"].statusUpdateTime; !got.Equal(t1) {
+		t.Fatalf("recorded status UpdateTime after Create = %v, want the returned %v", got, t1)
+	}
+
+	if _, err := c.Replace(ctx, applyStatus("a", t3, t3, failed())); err != nil {
+		t.Fatalf("Replace: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateSuccessful})
+	if got := c.entries["a"].statusUpdateTime; !got.Equal(t2) {
+		t.Fatalf("recorded status UpdateTime after Replace = %v, want the returned %v", got, t2)
+	}
+}
+
+func TestStatusCache_PreconditionFailedKeeps(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	if _, err := c.Create(ctx, applyStatus("a", t1, t1, succeeded())); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	inner.replaceErr = database.NewPreconditionFailedError()
+	inner.replaceObj = nil
+	if _, err := c.Replace(ctx, applyStatus("a", t1, t2, failed())); !database.IsPreconditionFailedError(err) {
+		t.Fatalf("Replace error = %v, want FailedPrecondition", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+}
+
+func TestStatusCache_DeleteRemoves(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	create := func() {
+		t.Helper()
+		if _, err := c.Create(ctx, applyStatus("a", t1, t1, succeeded())); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+	}
+
+	create()
+	inner.deleteErr = nil
+	if err := c.Delete(ctx, "a"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	wantAbsent(t, c, "a")
+
+	create()
+	inner.deleteErr = database.NewNotFoundError()
+	if err := c.Delete(ctx, "a"); !database.IsNotFoundError(err) {
+		t.Fatalf("Delete error = %v, want NotFound passed through", err)
+	}
+	wantAbsent(t, c, "a")
+
+	// Any other failure leaves the entry alone: the document may still exist.
+	create()
+	inner.deleteErr = status.Error(codes.Unavailable, "backend down")
+	if err := c.Delete(ctx, "a"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Delete error = %v, want Unavailable", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+}
+
+func TestStatusCache_ListSeedsWithoutPruning(t *testing.T) {
+	ctx := context.Background()
+	inner := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
+	c := newApplyCache(inner)
+
+	// "stale" is cached through the decorator and then removed behind its back.
+	if _, err := c.Create(ctx, applyStatus("stale", time.Time{}, t1, succeeded())); err != nil {
+		t.Fatalf("Create stale: %v", err)
+	}
+	if err := inner.Delete(ctx, "stale"); err != nil {
+		t.Fatalf("inner delete: %v", err)
+	}
+	for _, id := range []string{"a", "b"} {
+		if _, err := inner.Create(ctx, applyStatus(id, time.Time{}, t2, failed())); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	if c.Seeded() {
+		t.Fatal("Seeded() = true before any List")
+	}
+
+	items, err := c.List(ctx)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("List returned %d items, want 2", len(items))
+	}
+	if !c.Seeded() {
+		t.Error("Seeded() = false after a successful List")
+	}
+	for _, id := range []string{"a", "b"} {
+		wantSummary(t, c, id, metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateFailing})
+	}
+	// List never prunes: pruning would race with concurrent writes.
+	wantSummary(t, c, "stale", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+}
+
+func TestStatusCache_ListErrorNotSeeded(t *testing.T) {
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		listObjs: []*kubeapplier.ApplyDesire{applyStatus("a", t1, t1, succeeded())},
+		listErr:  status.Error(codes.Unavailable, "backend down"),
+	}
+	c := newApplyCache(inner)
+	if _, err := c.List(context.Background()); status.Code(err) != codes.Unavailable {
+		t.Fatalf("List error = %v, want Unavailable", err)
+	}
+	if c.Seeded() {
+		t.Error("Seeded() = true after a failing List")
+	}
+	wantAbsent(t, c, "a")
+}
+
+func TestStatusCache_StaleGetDoesNotOverwrite(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		replaceObj: applyStatus("a", t2, t2, succeeded()),
+	}
+	c := newApplyCache(inner)
+	if _, err := c.Replace(ctx, applyStatus("a", t1, t2, succeeded())); err != nil {
+		t.Fatalf("Replace: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateSuccessful})
+
+	// A slower, older read returns the previous document with different
+	// conditions; it must not roll the summary back.
+	inner.getObj = applyStatus("a", t1, t1, failed())
+	if _, err := c.Get(ctx, "a"); err != nil {
+		t.Fatalf("stale Get: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateSuccessful})
+
+	// A read of the same version is accepted, and a newer one always wins.
+	inner.getObj = applyStatus("a", t2, t2, failed())
+	if _, err := c.Get(ctx, "a"); err != nil {
+		t.Fatalf("equal Get: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateFailing})
+	inner.getObj = applyStatus("a", t3, t3, succeeded())
+	if _, err := c.Get(ctx, "a"); err != nil {
+		t.Fatalf("newer Get: %v", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t3, State: metrics.DesireStateSuccessful})
+}
+
+func TestStatusCache_PassThrough(t *testing.T) {
+	ctx := context.Background()
+	errGet := errors.New("get failed")
+	errList := errors.New("list failed")
+	errCreate := errors.New("create failed")
+	errReplace := errors.New("replace failed")
+	errDelete := errors.New("delete failed")
+
+	getObj := applyStatus("g", t1, t1, succeeded())
+	listObj := applyStatus("l", t1, t1, succeeded())
+	createObj := applyStatus("c", t1, t1, succeeded())
+	replaceObj := applyStatus("r", t1, t1, succeeded())
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		getObj: getObj, getErr: errGet,
+		listObjs: []*kubeapplier.ApplyDesire{listObj}, listErr: errList,
+		createObj: createObj, createErr: errCreate,
+		replaceObj: replaceObj, replaceErr: errReplace,
+		deleteErr: errDelete,
+	}
+	c := newApplyCache(inner)
+
+	if got, err := c.Get(ctx, "g"); got != getObj || err != errGet {
+		t.Errorf("Get = (%p, %v), want (%p, %v)", got, err, getObj, errGet)
+	}
+	if got, err := c.List(ctx); len(got) != 1 || got[0] != listObj || err != errList {
+		t.Errorf("List = (%v, %v), want ([%p], %v)", got, err, listObj, errList)
+	}
+	if got, err := c.Create(ctx, createObj); got != createObj || err != errCreate {
+		t.Errorf("Create = (%p, %v), want (%p, %v)", got, err, createObj, errCreate)
+	}
+	if got, err := c.Replace(ctx, replaceObj); got != replaceObj || err != errReplace {
+		t.Errorf("Replace = (%p, %v), want (%p, %v)", got, err, replaceObj, errReplace)
+	}
+	if err := c.Delete(ctx, "d"); err != errDelete {
+		t.Errorf("Delete = %v, want %v", err, errDelete)
+	}
+
+	// Successful results pass through unchanged too, including the pointers.
+	inner.getErr, inner.listErr, inner.createErr, inner.replaceErr, inner.deleteErr = nil, nil, nil, nil, nil
+	if got, err := c.Get(ctx, "g"); got != getObj || err != nil {
+		t.Errorf("Get = (%p, %v), want (%p, nil)", got, err, getObj)
+	}
+	if got, err := c.List(ctx); len(got) != 1 || got[0] != listObj || err != nil {
+		t.Errorf("List = (%v, %v), want ([%p], nil)", got, err, listObj)
+	}
+	if got, err := c.Create(ctx, createObj); got != createObj || err != nil {
+		t.Errorf("Create = (%p, %v), want (%p, nil)", got, err, createObj)
+	}
+	if got, err := c.Replace(ctx, replaceObj); got != replaceObj || err != nil {
+		t.Errorf("Replace = (%p, %v), want (%p, nil)", got, err, replaceObj)
+	}
+	if err := c.Delete(ctx, "d"); err != nil {
+		t.Errorf("Delete = %v, want nil", err)
+	}
+}
+
+func TestStatusCache_ReadNeverDegraded(t *testing.T) {
+	ctx := context.Background()
+	doc := &kubeapplier.ReadDesire{}
+	doc.SetDocumentID("r")
+	doc.SetUpdateTime(t1)
+	doc.Status.ObservedDesireUpdateTime = t1
+	doc.Status.Conditions = []metav1.Condition{failed(), degradedTrue()}
+	inner := &faultyCRUD[kubeapplier.ReadDesire]{getObj: doc}
+	c := NewCRUD[kubeapplier.ReadDesire, *kubeapplier.ReadDesire](
+		inner, metrics.DesireTypeRead,
+		func(d *kubeapplier.ReadDesire) ([]metav1.Condition, time.Time) {
+			return d.Status.Conditions, d.Status.ObservedDesireUpdateTime
+		})
+
+	if _, err := c.Get(ctx, "r"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	wantSummary(t, c, "r", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateFailing})
+}
+
+func TestStatusCache_ClientWrapsOnce(t *testing.T) {
+	fake := listertesting.NewFakeKubeApplierDBClient()
+	client := NewClient(fake)
+
+	if client.ApplyDesireStatus() != client.ApplyDesireStatus() {
+		t.Error("ApplyDesireStatus() returned different instances")
+	}
+	if client.DeleteDesireStatus() != client.DeleteDesireStatus() {
+		t.Error("DeleteDesireStatus() returned different instances")
+	}
+	if client.ReadDesireStatus() != client.ReadDesireStatus() {
+		t.Error("ReadDesireStatus() returned different instances")
+	}
+	if client.ApplyDesireStatus() == fake.ApplyDesireStatus() {
+		t.Error("ApplyDesireStatus() is the undecorated inner CRUD")
+	}
+
+	if client.ApplyDesireSpecs() != fake.ApplyDesireSpecs() {
+		t.Error("ApplyDesireSpecs() does not delegate to the inner client")
+	}
+	if client.DeleteDesireSpecs() != fake.DeleteDesireSpecs() {
+		t.Error("DeleteDesireSpecs() does not delegate to the inner client")
+	}
+	if client.ReadDesireSpecs() != fake.ReadDesireSpecs() {
+		t.Error("ReadDesireSpecs() does not delegate to the inner client")
+	}
+
+	// Each status source is the decorator of its own kind.
+	if client.StatusSource(metrics.DesireTypeApply) != metrics.StatusSource(client.apply) ||
+		client.StatusSource(metrics.DesireTypeDelete) != metrics.StatusSource(client.delete) ||
+		client.StatusSource(metrics.DesireTypeRead) != metrics.StatusSource(client.read) {
+		t.Error("StatusSource(type) is not the decorator of that type")
+	}
+
+	// An unknown type is never seeded, even after every real List succeeds.
+	ctx := context.Background()
+	if _, err := client.ApplyDesireStatus().List(ctx); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if !client.StatusSource(metrics.DesireTypeApply).Seeded() {
+		t.Error("apply source not seeded after a successful List")
+	}
+	unknown := client.StatusSource("bogus")
+	if unknown.Seeded() {
+		t.Error("StatusSource of an unknown type is Seeded")
+	}
+	if _, ok := unknown.Lookup("anything"); ok {
+		t.Error("StatusSource of an unknown type found an entry")
+	}
+}
+
+func TestStatusCache_RaceWithCollect(t *testing.T) {
+	const (
+		documents  = 8
+		iterations = 300
+		writers    = 4
+	)
+	ctx := context.Background()
+	inner := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
+	c := newApplyCache(inner)
+
+	specs := make([]metrics.SpecView, 0, documents)
+	for i := range documents {
+		specs = append(specs, metrics.SpecView{DocumentID: fmt.Sprintf("doc-%d", i), UpdateTime: base})
+	}
+	// Seed so the type is ready from the first gather.
+	if _, err := c.List(ctx); err != nil {
+		t.Fatalf("seed List: %v", err)
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(metrics.NewDesireCollector(
+		clocktesting.NewFakePassiveClock(base.Add(time.Minute)),
+		metrics.DesireSource{
+			Type:   metrics.DesireTypeApply,
+			Specs:  func() ([]metrics.SpecView, error) { return specs, nil },
+			Status: c.Lookup,
+			Ready:  metrics.DesireSourceReady(func() bool { return true }, c.Seeded),
+		}))
+
+	var (
+		wg       sync.WaitGroup
+		done     atomic.Bool
+		gathers  atomic.Int64
+		failures atomic.Int64
+	)
+
+	// Writers exercise every decorator method concurrently. Precondition and
+	// not-found failures are expected under contention and ignored.
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				id := fmt.Sprintf("doc-%d", (i+w)%documents)
+				_, _ = c.Create(ctx, applyStatus(id, time.Time{}, base, succeeded()))
+				if got, err := c.Get(ctx, id); err == nil {
+					got.Status.Conditions = []metav1.Condition{failed(), degradedTrue()}
+					_, _ = c.Replace(ctx, got)
+				}
+				if i%7 == 0 {
+					_, _ = c.List(ctx)
+				}
+				if i%5 == 0 {
+					_ = c.Delete(ctx, id)
+				}
+			}
+		}()
+	}
+
+	gatherDone := make(chan struct{})
+	go func() {
+		defer close(gatherDone)
+		for !done.Load() {
+			counts := metricstest.GaugeSeriesFrom(t, reg, "kube_applier_desires")
+			lag := metricstest.GaugeSeriesFrom(t, reg, "kube_applier_desire_convergence_lag_seconds")
+			gathers.Add(1)
+
+			var total float64
+			for _, v := range counts {
+				total += v
+			}
+			// Each desire is counted in at most one state, whichever summary
+			// (old or new) the gather saw for it.
+			if len(counts) != 3 || total > documents {
+				failures.Add(1)
+				t.Errorf("counts = %v, want 3 series summing to at most %d", counts, documents)
+			}
+			if got := lag[metricstest.Key("desire_type", "apply")]; got < 0 || got > 60 {
+				failures.Add(1)
+				t.Errorf("lag = %v, want within [0, 60]", got)
+			}
+		}
+	}()
+
+	wg.Wait()
+	done.Store(true)
+	<-gatherDone
+
+	if gathers.Load() == 0 {
+		t.Fatal("no gather ran concurrently with the writers")
+	}
+	if failures.Load() != 0 {
+		t.Fatalf("%d gathers failed their invariants", failures.Load())
+	}
+}

@@ -19,7 +19,9 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
+	utilsclock "k8s.io/utils/clock"
 
+	"github.com/openshift-online/kube-applier-gcp/internal/statuscache"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/apply_desire"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/delete_desire"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/read_desire_manager"
@@ -125,30 +127,41 @@ func (o *Options) runControllersUnderLeaderElection(
 ) error {
 	logger := klog.FromContext(ctx)
 
+	// db observes every status read and write the controllers make, so the
+	// desire gauges need no Firestore access of their own.
+	db := statuscache.NewClient(o.KubeApplierDBClient)
+
 	applyInformer, _ := o.Informers.ApplyDesires()
 	deleteInformer, _ := o.Informers.DeleteDesires()
 	readInformer, _ := o.Informers.ReadDesires()
 
 	applyCtl, err := apply_desire.NewApplyDesireController(
 		applyInformer, o.DynamicClient,
-		o.KubeApplierDBClient.ApplyDesireSpecs(), o.KubeApplierDBClient.ApplyDesireStatus(),
+		db.ApplyDesireSpecs(), db.ApplyDesireStatus(),
 		apply_desire.Config{})
 	if err != nil {
 		return fmt.Errorf("apply controller: %w", err)
 	}
 	deleteCtl, err := delete_desire.NewDeleteDesireController(
 		deleteInformer, o.DynamicClient,
-		o.KubeApplierDBClient.DeleteDesireSpecs(), o.KubeApplierDBClient.DeleteDesireStatus(),
+		db.DeleteDesireSpecs(), db.DeleteDesireStatus(),
 		delete_desire.Config{})
 	if err != nil {
 		return fmt.Errorf("delete controller: %w", err)
 	}
 	readMgr, err := read_desire_manager.NewReadDesireInformerManagingController(
 		readInformer, o.DynamicClient,
-		o.KubeApplierDBClient.ReadDesireSpecs(), o.KubeApplierDBClient.ReadDesireStatus(),
+		db.ReadDesireSpecs(), db.ReadDesireStatus(),
 		read_desire_manager.Config{})
 	if err != nil {
 		return fmt.Errorf("read manager: %w", err)
+	}
+
+	// Registered before the elector runs so a standby serves the desire
+	// families as absent rather than zero. Register, not MustRegister, so a
+	// repeated registration is an error and not a panic.
+	if err := o.metricsRegisterer().Register(newDesireCollector(utilsclock.RealClock{}, o.Informers, db)); err != nil {
+		return fmt.Errorf("register desire collector: %w", err)
 	}
 
 	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{

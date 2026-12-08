@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -285,4 +286,188 @@ func TestDesireMetrics_EndToEnd(t *testing.T) {
 			t.Errorf("scrape C: missing line %q in:\n%s", line, body)
 		}
 	}
+}
+
+// seedSuccessfulApplyStatus writes a converged Successful=True status document
+// for spec straight into the fake status store, bypassing the decorator, so a
+// later List through the decorator sees it as pre-existing state.
+func seedSuccessfulApplyStatus(
+	ctx context.Context, t *testing.T, fakeDB *listertesting.FakeKubeApplierDBClient, spec *kubeapplier.ApplyDesire,
+) {
+	t.Helper()
+	status := &kubeapplier.ApplyDesire{}
+	status.SetDocumentID(spec.GetDocumentID())
+	status.Status.ObservedDesireUpdateTime = spec.GetUpdateTime()
+	status.Status.Conditions = []metav1.Condition{{
+		Type: kubeapplier.ConditionTypeSuccessful, Status: metav1.ConditionTrue,
+		Reason: kubeapplier.ConditionReasonNoErrors,
+	}}
+	if _, err := fakeDB.ApplyDesireStatusCRUD().Create(ctx, status); err != nil {
+		t.Fatalf("seed apply status: %v", err)
+	}
+}
+
+func TestDesireMetrics_InformerResyncNoDoubleCount(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fakeDB := listertesting.NewFakeKubeApplierDBClient()
+	created, err := fakeDB.ApplyDesireSpecsCRUD().Create(ctx, newConfigMapApplyDesire("cm1"))
+	if err != nil {
+		t.Fatalf("seed apply spec: %v", err)
+	}
+	seedSuccessfulApplyStatus(ctx, t, fakeDB, created)
+	db := statuscache.NewClient(fakeDB)
+
+	// client-go raises resync periods below one second to one second, so three
+	// resyncs take about three seconds.
+	f := newFakeDesireInformers([]kubeapplier.ApplyDesire{*created}, nil, nil, 20*time.Millisecond)
+	var resyncs atomic.Int32
+	applyInformer, _ := f.ApplyDesires()
+	if _, err := applyInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: func(_, _ any) { resyncs.Add(1) },
+	}); err != nil {
+		t.Fatalf("add handler: %v", err)
+	}
+	if err := f.startAndSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStatusSources(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+
+	clock := clocktesting.NewFakePassiveClock(created.GetUpdateTime().Add(time.Minute))
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(newDesireCollector(clock, f, db))
+
+	deadline := time.Now().Add(15 * time.Second)
+	for resyncs.Load() < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d resync Update deliveries before the deadline, want at least 3", resyncs.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	body := scrape(t, reg)
+	if line := `kube_applier_desires{desire_type="apply",state="successful"} 1`; !hasLine(body, line) {
+		t.Errorf("after %d resyncs: missing line %q in:\n%s", resyncs.Load(), line, body)
+	}
+	if line := `kube_applier_desire_convergence_lag_seconds{desire_type="apply"} 0`; !hasLine(body, line) {
+		t.Errorf("after %d resyncs: missing line %q in:\n%s", resyncs.Load(), line, body)
+	}
+}
+
+func TestDesireMetrics_DeletedDesireDisappears(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fakeDB := listertesting.NewFakeKubeApplierDBClient()
+	created, err := fakeDB.ApplyDesireSpecsCRUD().Create(ctx, newConfigMapApplyDesire("cm1"))
+	if err != nil {
+		t.Fatalf("seed apply spec: %v", err)
+	}
+	seedSuccessfulApplyStatus(ctx, t, fakeDB, created)
+	db := statuscache.NewClient(fakeDB)
+
+	f := newFakeDesireInformers([]kubeapplier.ApplyDesire{*created}, nil, nil, 0)
+	if err := f.startAndSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStatusSources(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+
+	clock := clocktesting.NewFakePassiveClock(created.GetUpdateTime().Add(time.Minute))
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(newDesireCollector(clock, f, db))
+
+	if line := `kube_applier_desires{desire_type="apply",state="successful"} 1`; !hasLine(scrape(t, reg), line) {
+		t.Fatalf("before delete: missing line %q", line)
+	}
+
+	// The fake watcher's channel is unbuffered, so the send completes only once
+	// the reflector is reading the watch.
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		f.applyWatch.Delete(created.DeepCopy())
+	}()
+	select {
+	case <-sent:
+	case <-time.After(10 * time.Second):
+		t.Fatal("watch Delete event was not consumed within 10s")
+	}
+
+	_, lister := f.ApplyDesires()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		items, err := lister.List()
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(items) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lister still holds the deleted desire after 10s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	body := scrape(t, reg)
+	for _, line := range []string{
+		`kube_applier_desires{desire_type="apply",state="successful"} 0`,
+		`kube_applier_desires{desire_type="apply",state="failing"} 0`,
+		`kube_applier_desires{desire_type="apply",state="degraded"} 0`,
+		`kube_applier_desire_convergence_lag_seconds{desire_type="apply"} 0`,
+	} {
+		if !hasLine(body, line) {
+			t.Errorf("after delete: missing line %q in:\n%s", line, body)
+		}
+	}
+}
+
+func TestDesireMetrics_StandbyAbsent(t *testing.T) {
+	requireNoDesireSeries := func(t *testing.T, body string) {
+		t.Helper()
+		if hasLinePrefix(body, "kube_applier_desires") ||
+			hasLinePrefix(body, "kube_applier_desire_convergence_lag_seconds") {
+			t.Errorf("want no desire series, got:\n%s", body)
+		}
+	}
+
+	t.Run("informers never started, status seeded", func(t *testing.T) {
+		ctx := context.Background()
+		fakeDB := listertesting.NewFakeKubeApplierDBClient()
+		created, err := fakeDB.ApplyDesireSpecsCRUD().Create(ctx, newConfigMapApplyDesire("cm1"))
+		if err != nil {
+			t.Fatalf("seed apply spec: %v", err)
+		}
+		db := statuscache.NewClient(fakeDB)
+		f := newFakeDesireInformers([]kubeapplier.ApplyDesire{*created}, nil, nil, 0)
+		if err := seedStatusSources(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(newDesireCollector(clocktesting.NewFakePassiveClock(time.Unix(1_000, 0)), f, db))
+		requireNoDesireSeries(t, scrape(t, reg))
+	})
+
+	t.Run("informers synced, status not seeded", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fakeDB := listertesting.NewFakeKubeApplierDBClient()
+		created, err := fakeDB.ApplyDesireSpecsCRUD().Create(ctx, newConfigMapApplyDesire("cm1"))
+		if err != nil {
+			t.Fatalf("seed apply spec: %v", err)
+		}
+		db := statuscache.NewClient(fakeDB)
+		f := newFakeDesireInformers([]kubeapplier.ApplyDesire{*created}, nil, nil, 0)
+		if err := f.startAndSync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(newDesireCollector(clocktesting.NewFakePassiveClock(time.Unix(1_000, 0)), f, db))
+		requireNoDesireSeries(t, scrape(t, reg))
+	})
 }

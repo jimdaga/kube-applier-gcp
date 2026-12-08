@@ -58,6 +58,9 @@ type familySpec struct {
 var projectFamilies = []familySpec{
 	{"kube_applier_health", "GAUGE", nil},
 	{"kube_applier_sync_total", "COUNTER", []string{"desire_type", "reason", "result"}},
+	{"kube_applier_firestore_requests_total", "COUNTER", []string{"code", "database", "operation"}},
+	{"kube_applier_firestore_request_duration_seconds", "HISTOGRAM", []string{"database", "operation"}},
+	{"kube_applier_watch_stream_errors_total", "COUNTER", []string{"collection"}},
 }
 
 // upgradeTripwireFamilies pins families owned by k8s.io/component-base and

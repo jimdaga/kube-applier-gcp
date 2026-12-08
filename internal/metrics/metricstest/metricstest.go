@@ -89,3 +89,111 @@ func AssertSyncUnchanged(t testing.TB, before, after map[string]float64) {
 		t.Fatalf("want no change, changed series: %s", describe(delta))
 	}
 }
+
+// Key builds a snapshot map key from label name/value pairs: the pairs are
+// sorted by name and joined as name=value separated by commas, so
+// Key("operation","get","code","OK") returns "code=OK,operation=get". It panics
+// on an odd argument count.
+func Key(pairs ...string) string {
+	if len(pairs)%2 != 0 {
+		panic("metricstest.Key: odd number of arguments")
+	}
+	kv := make([][2]string, 0, len(pairs)/2)
+	for i := 0; i < len(pairs); i += 2 {
+		kv = append(kv, [2]string{pairs[i], pairs[i+1]})
+	}
+	sort.Slice(kv, func(i, j int) bool { return kv[i][0] < kv[j][0] })
+	parts := make([]string, 0, len(kv))
+	for _, p := range kv {
+		parts = append(parts, p[0]+"="+p[1])
+	}
+	return strings.Join(parts, ",")
+}
+
+// CounterSnapshot gathers the legacyregistry and returns the current value of
+// every series of the named counter family, keyed by Key over all its labels.
+// It fails the test when the gather fails or the family is absent, so no test
+// can pass vacuously.
+func CounterSnapshot(t testing.TB, family string) map[string]float64 {
+	t.Helper()
+	families, err := legacyregistry.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather legacyregistry: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() != family {
+			continue
+		}
+		snap := map[string]float64{}
+		for _, m := range mf.GetMetric() {
+			pairs := make([]string, 0, 2*len(m.GetLabel()))
+			for _, lp := range m.GetLabel() {
+				pairs = append(pairs, lp.GetName(), lp.GetValue())
+			}
+			snap[Key(pairs...)] = m.GetCounter().GetValue()
+		}
+		return snap
+	}
+	t.Fatalf("metric family %s not found in legacyregistry", family)
+	return nil
+}
+
+// HistogramSample is one histogram child: its sample count, sum, and cumulative
+// bucket counts keyed by upper bound. The implicit +Inf bucket is not listed;
+// its count is Count.
+type HistogramSample struct {
+	Count   uint64
+	Sum     float64
+	Buckets map[float64]uint64
+}
+
+// HistogramSnapshot gathers the legacyregistry and returns every child of the
+// named histogram family keyed by Key over its labels. It fails the test when
+// the gather fails or the family is absent.
+func HistogramSnapshot(t testing.TB, family string) map[string]HistogramSample {
+	t.Helper()
+	families, err := legacyregistry.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather legacyregistry: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() != family {
+			continue
+		}
+		snap := map[string]HistogramSample{}
+		for _, m := range mf.GetMetric() {
+			pairs := make([]string, 0, 2*len(m.GetLabel()))
+			for _, lp := range m.GetLabel() {
+				pairs = append(pairs, lp.GetName(), lp.GetValue())
+			}
+			h := m.GetHistogram()
+			sample := HistogramSample{
+				Count:   h.GetSampleCount(),
+				Sum:     h.GetSampleSum(),
+				Buckets: map[float64]uint64{},
+			}
+			for _, b := range h.GetBucket() {
+				sample.Buckets[b.GetUpperBound()] = b.GetCumulativeCount()
+			}
+			snap[Key(pairs...)] = sample
+		}
+		return snap
+	}
+	t.Fatalf("metric family %s not found in legacyregistry", family)
+	return nil
+}
+
+// AssertCounterDelta fails unless the series that changed between the two
+// snapshots, and their deltas, equal want exactly.
+func AssertCounterDelta(t testing.TB, before, after, want map[string]float64) {
+	t.Helper()
+	got := changed(before, after)
+	if len(got) != len(want) {
+		t.Fatalf("want changes %s, got %s", describe(want), describe(got))
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("want changes %s, got %s", describe(want), describe(got))
+		}
+	}
+}

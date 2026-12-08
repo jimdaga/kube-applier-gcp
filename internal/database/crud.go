@@ -3,11 +3,13 @@ package database
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
 	kubeapplier "github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 )
 
@@ -34,7 +36,9 @@ func (c *firestoreSpecReader[T, PT]) col() *firestore.CollectionRef {
 }
 
 func (c *firestoreSpecReader[T, PT]) Get(ctx context.Context, documentID string) (*T, error) {
+	start := time.Now()
 	snap, err := c.col().Doc(documentID).Get(ctx)
+	metrics.ObserveFirestore(metrics.DatabaseSpecs, metrics.OperationGet, start, err)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, NewNotFoundError()

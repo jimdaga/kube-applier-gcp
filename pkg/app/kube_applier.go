@@ -50,9 +50,7 @@ func (o *Options) Run(ctx context.Context) error {
 	wg := sync.WaitGroup{}
 
 	if o.HealthzServerListenAddress != "" {
-		healthGauge := promauto.With(o.metricsRegisterer()).NewGauge(prometheus.GaugeOpts{
-			Name: "kube_applier_health", Help: "kube_applier_health is 1 when healthy",
-		})
+		healthGauge := newHealthGauge(o.metricsRegisterer())
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 			if err := electionChecker.Check(r); err != nil {
@@ -186,6 +184,14 @@ func (o *Options) runControllersUnderLeaderElection(
 	}
 	le.Run(ctx)
 	return nil
+}
+
+// newHealthGauge builds the kube_applier_health gauge on reg. It is a seam so
+// the exposition test can register the same family Run exposes.
+func newHealthGauge(reg prometheus.Registerer) prometheus.Gauge {
+	return promauto.With(reg).NewGauge(prometheus.GaugeOpts{
+		Name: "kube_applier_health", Help: "kube_applier_health is 1 when healthy",
+	})
 }
 
 func (o *Options) metricsRegisterer() prometheus.Registerer {

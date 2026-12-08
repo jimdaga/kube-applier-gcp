@@ -1,0 +1,24 @@
+{{- if .Values.podMonitoring.enabled }}
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: kube-applier-gcp
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: kube-applier-gcp
+spec:
+  selector:
+    matchLabels:
+      app: kube-applier-gcp
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.podMonitoring.interval | quote }}
+      metricRelabeling:
+        # Prometheus fully anchors every relabel regex (^(?s:<regex>)$), so the
+        # trailing .* is what turns each entry into a prefix match. Without it
+        # no real series name would match and collection would ingest nothing.
+        - action: keep
+          sourceLabels: [__name__]
+          regex: '^(?:({{ join "|" .Values.podMonitoring.keepPrefixes }}).*)$'
+{{- end }}

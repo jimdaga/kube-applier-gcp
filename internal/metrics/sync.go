@@ -101,6 +101,8 @@ var syncTotal = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 			"so a failing desire keeps incrementing its error series. " +
 			"reason=StatusWriteFailed covers any status-database read or write failure. " +
 			"A ReadDesireKubernetes pass ended by context cancellation is not counted. " +
+			"A ReadDesireKubernetes child whose informer never syncs never reaches SyncOnce and emits no series, " +
+			"so this metric does not cover that failure. " +
 			"reason=Panic is only observable when --exit-on-panic=false. " +
 			"A status write skipped by an UpdateTime precondition conflict counts as NoErrors.",
 	},

@@ -119,14 +119,26 @@ func (o *Options) Run(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// runControllersUnderLeaderElection wires the three controllers and runs them
-// inside the leader-election callback. Informers are started inside the
-// callback: a non-leader replica should not be reading Firestore.
-func (o *Options) runControllersUnderLeaderElection(
-	ctx context.Context, electionChecker *leaderelection.HealthzAdaptor,
-) error {
-	logger := klog.FromContext(ctx)
+// wiredControllers is everything runControllersUnderLeaderElection runs once
+// elected.
+type wiredControllers struct {
+	// db is the status-observing client every controller and cleaner received.
+	db          *statuscache.Client
+	apply       *apply_desire.ApplyDesireController
+	delete      *delete_desire.DeleteDesireController
+	readManager *read_desire_manager.ReadDesireInformerManagingController
+	// synced are the informer sync predicates to wait for before starting the
+	// controllers.
+	synced []cache.InformerSynced
+}
 
+// wireControllers builds the three controllers over a status-observing database
+// client and registers the desire collector. It starts nothing and reads
+// nothing from Firestore, so a standby replica can call it. It is a seam so a
+// test can check the production wiring: a controller handed the undecorated
+// status CRUD, or a missing collector registration, would leave the desire
+// families absent on the leader forever.
+func (o *Options) wireControllers() (*wiredControllers, error) {
 	// db observes every status read and write the controllers make, so the
 	// desire gauges need no Firestore access of their own.
 	db := statuscache.NewClient(o.KubeApplierDBClient)
@@ -140,28 +152,50 @@ func (o *Options) runControllersUnderLeaderElection(
 		db.ApplyDesireSpecs(), db.ApplyDesireStatus(),
 		apply_desire.Config{})
 	if err != nil {
-		return fmt.Errorf("apply controller: %w", err)
+		return nil, fmt.Errorf("apply controller: %w", err)
 	}
 	deleteCtl, err := delete_desire.NewDeleteDesireController(
 		deleteInformer, o.DynamicClient,
 		db.DeleteDesireSpecs(), db.DeleteDesireStatus(),
 		delete_desire.Config{})
 	if err != nil {
-		return fmt.Errorf("delete controller: %w", err)
+		return nil, fmt.Errorf("delete controller: %w", err)
 	}
 	readMgr, err := read_desire_manager.NewReadDesireInformerManagingController(
 		readInformer, o.DynamicClient,
 		db.ReadDesireSpecs(), db.ReadDesireStatus(),
 		read_desire_manager.Config{})
 	if err != nil {
-		return fmt.Errorf("read manager: %w", err)
+		return nil, fmt.Errorf("read manager: %w", err)
 	}
 
 	// Registered before the elector runs so a standby serves the desire
 	// families as absent rather than zero. Register, not MustRegister, so a
 	// repeated registration is an error and not a panic.
 	if err := o.metricsRegisterer().Register(newDesireCollector(utilsclock.RealClock{}, o.Informers, db)); err != nil {
-		return fmt.Errorf("register desire collector: %w", err)
+		return nil, fmt.Errorf("register desire collector: %w", err)
+	}
+
+	return &wiredControllers{
+		db:          db,
+		apply:       applyCtl,
+		delete:      deleteCtl,
+		readManager: readMgr,
+		synced:      []cache.InformerSynced{applyInformer.HasSynced, deleteInformer.HasSynced, readInformer.HasSynced},
+	}, nil
+}
+
+// runControllersUnderLeaderElection wires the three controllers and runs them
+// inside the leader-election callback. Informers are started inside the
+// callback: a non-leader replica should not be reading Firestore.
+func (o *Options) runControllersUnderLeaderElection(
+	ctx context.Context, electionChecker *leaderelection.HealthzAdaptor,
+) error {
+	logger := klog.FromContext(ctx)
+
+	wired, err := o.wireControllers()
+	if err != nil {
+		return err
 	}
 
 	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
@@ -174,15 +208,14 @@ func (o *Options) runControllersUnderLeaderElection(
 				logger.Info("acquired leader election lease; starting informers and controllers")
 				go o.Informers.RunWithContext(ctx)
 
-				if !cache.WaitForCacheSync(ctx.Done(),
-					applyInformer.HasSynced, deleteInformer.HasSynced, readInformer.HasSynced) {
+				if !cache.WaitForCacheSync(ctx.Done(), wired.synced...) {
 					logger.Info("informer caches did not sync; aborting controller startup")
 					return
 				}
 
-				go applyCtl.Run(ctx, threadsApply)
-				go deleteCtl.Run(ctx, threadsDelete)
-				go readMgr.Run(ctx, threadsReadManager)
+				go wired.apply.Run(ctx, threadsApply)
+				go wired.delete.Run(ctx, threadsDelete)
+				go wired.readManager.Run(ctx, threadsReadManager)
 			},
 			OnStoppedLeading: func() {
 				logger.Info("lost leader election lease")

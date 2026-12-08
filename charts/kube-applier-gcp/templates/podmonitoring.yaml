@@ -1,4 +1,18 @@
 {{- if .Values.podMonitoring.enabled }}
+{{- /*
+Guards sit inside the gate so a disabled chart never evaluates them. An empty
+allowlist would render () and silently keep nothing; an entry that is not a
+plain metric-name prefix could widen the filter with regex syntax and route
+arbitrary families into Cloud Monitoring.
+*/ -}}
+{{- if not .Values.podMonitoring.keepPrefixes }}
+{{- fail "podMonitoring.keepPrefixes must not be empty" }}
+{{- end }}
+{{- range .Values.podMonitoring.keepPrefixes }}
+{{- if not (regexMatch "^[a-zA-Z_:][a-zA-Z0-9_:]*$" (toString .)) }}
+{{- fail (printf "podMonitoring.keepPrefixes entry %q is not a metric-name prefix" (toString .)) }}
+{{- end }}
+{{- end }}
 apiVersion: monitoring.googleapis.com/v1
 kind: PodMonitoring
 metadata:
@@ -13,7 +27,7 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
-      interval: {{ .Values.podMonitoring.interval | quote }}
+      interval: {{ required "podMonitoring.interval is required when podMonitoring.enabled is true" .Values.podMonitoring.interval | quote }}
       metricRelabeling:
         # Prometheus fully anchors every relabel regex (^(?s:<regex>)$), so the
         # trailing .* is what turns each entry into a prefix match. Without it

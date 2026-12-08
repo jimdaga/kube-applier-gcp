@@ -33,6 +33,15 @@ import (
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/keys"
 )
 
+// QueueName is the workqueue name shared by every per-ReadDesire child. Using
+// one fixed name keeps the workqueue_* series bounded and free of document,
+// cluster and nodepool identifiers, however many ReadDesires exist. Adds,
+// retries, queue_duration, work_duration and depth aggregate correctly across
+// children. workqueue_unfinished_work_seconds and
+// workqueue_longest_running_processor_seconds are set-style gauges, so they
+// show only the last child queue to write; that is accepted (D-12).
+const QueueName = "ReadDesireKubernetesController"
+
 // ResyncDuration is how often a ReadDesireKubernetesController re-evaluates
 // even without a fresh kube event, so a missing target object can be reflected
 // into status.
@@ -96,7 +105,7 @@ func NewReadDesireKubernetesController(
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[keys.ReadDesireKey](),
 			workqueue.TypedRateLimitingQueueConfig[keys.ReadDesireKey]{
-				Name: fmt.Sprintf("ReadDesireKubernetesController_%s_%s_%s", key.ClusterID, key.NodePoolName, key.Name),
+				Name: QueueName,
 			},
 		),
 		writer: desirestatuswriter.New[kubeapplier.ReadDesire, keys.ReadDesireKey, *kubeapplier.ReadDesire](

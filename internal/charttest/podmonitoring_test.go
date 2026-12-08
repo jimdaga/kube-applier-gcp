@@ -1,9 +1,15 @@
 package charttest
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
+
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
 // keepFilterRegex is the exact metricRelabeling keep-filter regex rendered by
@@ -16,6 +22,13 @@ import (
 // regex can be caught before it reaches Cloud Monitoring.
 const keepFilterRegex = `^(?:(kube_applier_|workqueue_|rest_client_|leader_election_|informer_|go_|process_).*)$`
 
+// defaultPrefixes are the values.yaml defaults for podMonitoring.keepPrefixes,
+// in order.
+var defaultPrefixes = []string{
+	"kube_applier_", "workqueue_", "rest_client_", "leader_election_",
+	"informer_", "go_", "process_",
+}
+
 // promAnchored compiles re the way Prometheus does for relabel regexes.
 func promAnchored(re string) *regexp.Regexp {
 	return regexp.MustCompile("^(?s:" + re + ")$")
@@ -23,18 +36,138 @@ func promAnchored(re string) *regexp.Regexp {
 
 // --- Keep Filter Tests ---
 
-// TestKeepFilter checks the shipped keep regex under Prometheus anchoring.
+// TestKeepFilter checks the shipped keep regex under Prometheus anchoring:
+// every allowlisted family (including histogram suffix series) is kept and
+// near-miss decoys are dropped. It needs no helm binary.
 func TestKeepFilter(t *testing.T) {
 	re := promAnchored(keepFilterRegex)
-	if !re.MatchString("kube_applier_desires") {
-		t.Error("filter drops kube_applier_desires")
+	kept := []string{
+		"kube_applier_desires",
+		"kube_applier_desire_convergence_lag_seconds",
+		"kube_applier_sync_total",
+		"kube_applier_firestore_requests_total",
+		"kube_applier_firestore_request_duration_seconds_bucket",
+		"kube_applier_firestore_request_duration_seconds_count",
+		"kube_applier_watch_stream_errors_total",
+		"kube_applier_health",
+		"workqueue_depth",
+		"rest_client_requests_total",
+		"leader_election_master_status",
+		"informer_queued_items",
+		"informer_processing_latency_seconds_sum",
+		"informer_store_resource_version",
+		"go_goroutines",
+		"process_cpu_seconds_total",
 	}
-	if re.MatchString("promhttp_metric_handler_requests_total") {
-		t.Error("filter keeps promhttp_metric_handler_requests_total")
+	for _, name := range kept {
+		if !re.MatchString(name) {
+			t.Errorf("filter drops %q", name)
+		}
+	}
+	dropped := []string{
+		"promhttp_metric_handler_requests_total",
+		"registered_metrics_total",
+		"kubernetes_build_info",
+		"apiserver_request_total",
+		"kube_state_metrics_x",
+		"kube_applier",
+		"xkube_applier_x",
+		"Kube_applier_x",
+		"go",
+		"process",
+		"processor_x",
+		"gox_total",
+		"workqueue",
+		"",
+	}
+	for _, name := range dropped {
+		if re.MatchString(name) {
+			t.Errorf("filter keeps %q", name)
+		}
+	}
+
+	// Negative control: without the trailing .* the anchored alternation
+	// matches only a name that is exactly a prefix, so it keeps nothing real.
+	bare := promAnchored("(" + strings.Join(defaultPrefixes, "|") + ")")
+	for _, name := range kept {
+		if bare.MatchString(name) {
+			t.Errorf("bare alternation keeps %q; the negative control is broken", name)
+		}
+	}
+}
+
+// TestKeepFilterPinned pins values.yaml and the template text to the tested
+// regex without helm, so a drifted default or a changed join construct fails
+// in every go test run.
+func TestKeepFilterPinned(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(chartPath, "values.yaml"))
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	var values map[string]any
+	if err := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096).Decode(&values); err != nil {
+		t.Fatalf("decode values.yaml: %v", err)
+	}
+	pm := asMap(t, values["podMonitoring"], "podMonitoring values")
+	if pm["enabled"] != false {
+		t.Errorf("podMonitoring.enabled = %v, want false", pm["enabled"])
+	}
+	if pm["interval"] != "30s" {
+		t.Errorf("podMonitoring.interval = %v, want 30s", pm["interval"])
+	}
+	var prefixes []string
+	for _, p := range asSlice(t, pm["keepPrefixes"], "keepPrefixes") {
+		s, ok := p.(string)
+		if !ok {
+			t.Fatalf("keepPrefixes entry is %T, want string", p)
+		}
+		prefixes = append(prefixes, s)
+	}
+	if !reflect.DeepEqual(prefixes, defaultPrefixes) {
+		t.Errorf("keepPrefixes = %v, want %v", prefixes, defaultPrefixes)
+	}
+	if got := "^(?:(" + strings.Join(prefixes, "|") + ").*)$"; got != keepFilterRegex {
+		t.Errorf("regex built from values = %q, want %q", got, keepFilterRegex)
+	}
+
+	tmpl, err := os.ReadFile(filepath.Join(chartPath, "templates", "podmonitoring.yaml"))
+	if err != nil {
+		t.Fatalf("read podmonitoring.yaml: %v", err)
+	}
+	const construct = `regex: '^(?:({{ join "|" .Values.podMonitoring.keepPrefixes }}).*)$'`
+	if !strings.Contains(string(tmpl), construct) {
+		t.Errorf("template does not contain the pinned join construct %s", construct)
 	}
 }
 
 // --- PodMonitoring Render Tests ---
+
+// pmEndpoint renders the chart with extra flags and returns the single
+// PodMonitoring document and its single endpoint.
+func pmEndpoint(t *testing.T, args ...string) (map[string]any, map[string]any) {
+	t.Helper()
+	docs := decodeDocs(t, mustRender(t, args...))
+	pms := docsOfKind(docs, "PodMonitoring")
+	if len(pms) != 1 {
+		t.Fatalf("render has %d PodMonitoring documents, want 1", len(pms))
+	}
+	spec := asMap(t, pms[0]["spec"], "PodMonitoring spec")
+	endpoints := asSlice(t, spec["endpoints"], "PodMonitoring endpoints")
+	if len(endpoints) != 1 {
+		t.Fatalf("PodMonitoring has %d endpoints, want 1", len(endpoints))
+	}
+	return pms[0], asMap(t, endpoints[0], "endpoint")
+}
+
+// onlyRule returns the single metricRelabeling rule of an endpoint.
+func onlyRule(t *testing.T, ep map[string]any) map[string]any {
+	t.Helper()
+	relabels := asSlice(t, ep["metricRelabeling"], "metricRelabeling")
+	if len(relabels) != 1 {
+		t.Fatalf("endpoint has %d metricRelabeling rules, want 1", len(relabels))
+	}
+	return asMap(t, relabels[0], "relabel rule")
+}
 
 // TestPodMonitoringRender renders the whole chart with helm in both flag
 // states and checks the PodMonitoring contract structurally.
@@ -43,6 +176,13 @@ func TestPodMonitoringRender(t *testing.T) {
 		docs := decodeDocs(t, mustRender(t))
 		if got := docsOfKind(docs, "PodMonitoring"); len(got) != 0 {
 			t.Fatalf("default render has %d PodMonitoring documents, want 0", len(got))
+		}
+	})
+
+	t.Run("disabled_renders_none", func(t *testing.T) {
+		docs := decodeDocs(t, mustRender(t, "--set", "podMonitoring.enabled=false"))
+		if got := docsOfKind(docs, "PodMonitoring"); len(got) != 0 {
+			t.Fatalf("disabled render has %d PodMonitoring documents, want 0", len(got))
 		}
 	})
 
@@ -84,15 +224,118 @@ func TestPodMonitoringRender(t *testing.T) {
 			t.Errorf("selector matchLabels = %v, want Deployment pod labels %v", selector, podLabels)
 		}
 
-		relabels := asSlice(t, ep["metricRelabeling"], "metricRelabeling")
-		if len(relabels) == 0 {
-			t.Fatal("endpoint has no metricRelabeling")
-		}
-		rule := asMap(t, relabels[0], "relabel rule")
+		rule := onlyRule(t, ep)
 		if rule["regex"] != keepFilterRegex {
 			t.Errorf("rendered regex = %v, want %v", rule["regex"], keepFilterRegex)
 		}
 	})
+
+	t.Run("endpoint_contract", func(t *testing.T) {
+		docs := decodeDocs(t, mustRender(t, "--set", "podMonitoring.enabled=true"))
+		pm := docsOfKind(docs, "PodMonitoring")[0]
+		dep := docsOfKind(docs, "Deployment")[0]
+		_, ep := pmEndpoint(t, "--set", "podMonitoring.enabled=true")
+		if ep["path"] != "/metrics" {
+			t.Errorf("endpoint path = %v, want /metrics", ep["path"])
+		}
+		if ep["interval"] != "30s" {
+			t.Errorf("endpoint interval = %v, want 30s", ep["interval"])
+		}
+		pmNS := asMap(t, pm["metadata"], "PodMonitoring metadata")["namespace"]
+		depNS := asMap(t, dep["metadata"], "Deployment metadata")["namespace"]
+		if pmNS != depNS {
+			t.Errorf("PodMonitoring namespace = %v, want Deployment namespace %v", pmNS, depNS)
+		}
+		rule := onlyRule(t, ep)
+		if rule["action"] != "keep" {
+			t.Errorf("rule action = %v, want keep", rule["action"])
+		}
+		if !reflect.DeepEqual(rule["sourceLabels"], []any{"__name__"}) {
+			t.Errorf("rule sourceLabels = %v, want [__name__]", rule["sourceLabels"])
+		}
+	})
+
+	t.Run("interval_override", func(t *testing.T) {
+		_, ep := pmEndpoint(t, "--set", "podMonitoring.enabled=true", "--set", "podMonitoring.interval=60s")
+		if ep["interval"] != "60s" {
+			t.Errorf("endpoint interval = %v, want 60s", ep["interval"])
+		}
+	})
+
+	t.Run("single_prefix", func(t *testing.T) {
+		_, ep := pmEndpoint(t, "--set", "podMonitoring.enabled=true",
+			"--set-json", `podMonitoring.keepPrefixes=["kube_applier_"]`)
+		regex, _ := onlyRule(t, ep)["regex"].(string)
+		const want = `^(?:(kube_applier_).*)$`
+		if regex != want {
+			t.Fatalf("rendered regex = %q, want %q", regex, want)
+		}
+		re := promAnchored(regex)
+		if !re.MatchString("kube_applier_desires") {
+			t.Error("single-prefix filter drops kube_applier_desires")
+		}
+		if re.MatchString("go_goroutines") {
+			t.Error("single-prefix filter keeps go_goroutines")
+		}
+	})
+
+	t.Run("deterministic", func(t *testing.T) {
+		first, _ := pmEndpoint(t, "--set", "podMonitoring.enabled=true")
+		second, _ := pmEndpoint(t, "--set", "podMonitoring.enabled=true")
+		if !reflect.DeepEqual(first, second) {
+			t.Error("two renders with identical values produced different PodMonitoring documents")
+		}
+	})
+
+	t.Run("disabled_ignores_bad_values", func(t *testing.T) {
+		out, err := renderChart(t, "--set", "podMonitoring.enabled=false",
+			"--set-json", `podMonitoring.keepPrefixes=[]`, "--set", "podMonitoring.interval=")
+		if err != nil {
+			t.Fatalf("disabled render with bad values failed: %v\n%s", err, out)
+		}
+		if got := docsOfKind(decodeDocs(t, out), "PodMonitoring"); len(got) != 0 {
+			t.Fatalf("disabled render has %d PodMonitoring documents, want 0", len(got))
+		}
+	})
+}
+
+// TestPodMonitoringRejectsBadValues checks that, with collection enabled, a
+// values override cannot empty or widen the keep filter or drop the interval:
+// the render fails loudly with a named message instead.
+func TestPodMonitoringRejectsBadValues(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "empty_allowlist",
+			args: []string{"--set-json", `podMonitoring.keepPrefixes=[]`},
+			want: "podMonitoring.keepPrefixes must not be empty",
+		},
+		{
+			name: "non_prefix_entry",
+			args: []string{"--set-json", `podMonitoring.keepPrefixes=["kube_applier_.*"]`},
+			want: "is not a metric-name prefix",
+		},
+		{
+			name: "empty_interval",
+			args: []string{"--set", "podMonitoring.interval="},
+			want: "podMonitoring.interval is required",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--set", "podMonitoring.enabled=true"}, tc.args...)
+			out, err := renderChart(t, args...)
+			if err == nil {
+				t.Fatalf("render succeeded, want failure containing %q:\n%s", tc.want, out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("render output does not contain %q:\n%s", tc.want, out)
+			}
+		})
+	}
 }
 
 // asMap asserts v is a JSON-style object.

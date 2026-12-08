@@ -598,3 +598,42 @@ func TestConvergenceLag_NotReadyAbsent(t *testing.T) {
 		t.Errorf("ready apply lag = %v, want 60", got[lagKey(DesireTypeApply)])
 	}
 }
+
+// The lag is the age of a desire's latest spec revision, so a rewrite restarts
+// it even when the status observed nothing for a long time. The help text says
+// so; this pins both so the help cannot drift from the formula unnoticed.
+func TestConvergenceLag_LatestRevisionRestartsAge(t *testing.T) {
+	status := map[string]StatusSummary{
+		"a": {ObservedDesireUpdateTime: t0, State: DesireStateSuccessful},
+	}
+	spec := SpecView{DocumentID: "a", UpdateTime: t0.Add(time.Hour)}
+	reg, clock := newLagRegistry(t, t0.Add(time.Hour+10*time.Second),
+		testSource(DesireTypeApply, []SpecView{spec}, status, true))
+
+	if got := lagOf(t, reg, DesireTypeApply); got != 10 {
+		t.Errorf("lag after a rewrite an hour after the last observation = %v, want 10", got)
+	}
+	clock.SetTime(t0.Add(time.Hour + 5*time.Minute))
+	if got := lagOf(t, reg, DesireTypeApply); got != 300 {
+		t.Errorf("lag five minutes after the rewrite = %v, want 300", got)
+	}
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	var help string
+	for _, mf := range families {
+		if mf.GetName() == lagFamily {
+			help = mf.GetHelp()
+		}
+	}
+	for _, phrase := range []string{"latest spec revision", "restarts whenever a desire's spec is rewritten"} {
+		if !strings.Contains(help, phrase) {
+			t.Errorf("lag help text %q does not state %q", help, phrase)
+		}
+	}
+	if strings.Contains(help, "oldest spec update") {
+		t.Errorf("lag help text %q still claims the oldest spec update", help)
+	}
+}

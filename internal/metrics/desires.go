@@ -123,6 +123,13 @@ func DesireSourceReady(informerSynced, statusSeeded func() bool) func() bool {
 // DesireCollector is a stateless prometheus.Collector that computes
 // kube_applier_desires and kube_applier_desire_convergence_lag_seconds from
 // in-memory caches on every scrape.
+//
+// The lag of a desire type is the maximum, over its desires, of now minus the
+// desire's latest spec UpdateTime, counted only for desires whose status has not
+// observed that UpdateTime (or has no status). It is the age of the newest
+// unreflected spec revision per desire, not of the oldest: every spec rewrite
+// restarts that desire's age, so a desire rewritten more often than an alert
+// threshold never crosses it while its controller is wedged.
 type DesireCollector struct {
 	desires *prometheus.Desc
 	lag     *prometheus.Desc
@@ -155,8 +162,11 @@ func NewDesireCollector(clock utilsclock.PassiveClock, sources ...DesireSource) 
 		),
 		lag: prometheus.NewDesc(
 			"kube_applier_desire_convergence_lag_seconds",
-			"Age in seconds of the oldest spec update by desire_type whose effect is not yet reflected in status, "+
-				"0 when converged. A desire with no status yet counts as not converged. "+
+			"Maximum over the desires of a desire_type of the age in seconds of the desire's latest spec revision "+
+				"while its status has not yet observed that revision, 0 when every desire has converged. "+
+				"A desire with no status yet counts as not converged. "+
+				"The age restarts whenever a desire's spec is rewritten, so it measures how long the newest "+
+				"revision has waited, not how long the desire has been unconverged. "+
 				"A desire_type is absent until its informer has synced and its status has been listed.",
 			[]string{"desire_type"}, nil,
 		),

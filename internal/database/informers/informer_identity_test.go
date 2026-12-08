@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	dto "github.com/prometheus/client_model/go"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/component-base/metrics/legacyregistry"
 	// This test binary does not import pkg/app, so install the informer metrics
@@ -47,7 +46,15 @@ func familyLabelSets(t *testing.T, family string) []map[string]string {
 	return out
 }
 
-func labelMap(pairs []*dto.LabelPair) map[string]string {
+// labelPair is the read side of a gathered metric label pair. Naming it here
+// keeps the test from importing prometheus/client_model directly, which would
+// turn that indirect requirement into a direct one in go.mod.
+type labelPair interface {
+	GetName() string
+	GetValue() string
+}
+
+func labelMap[P labelPair](pairs []P) map[string]string {
 	m := make(map[string]string, len(pairs))
 	for _, lp := range pairs {
 		m[lp.GetName()] = lp.GetValue()
@@ -123,21 +130,18 @@ func TestInformerIdentifier_FirestoreInformers(t *testing.T) {
 				continue
 			}
 			for _, m := range mf.GetMetric() {
-				pairs := map[string]*dto.LabelPair{}
-				for _, lp := range m.GetLabel() {
-					pairs[lp.GetName()] = lp
-				}
-				if lp := pairs["name"]; lp == nil || lp.GetValue() != metrics.InformerIdentityName {
-					t.Errorf("family %s series %v: name label = %v, want %q", family, labelMap(m.GetLabel()), lp, metrics.InformerIdentityName)
+				pairs := labelMap(m.GetLabel())
+				if v, ok := pairs["name"]; !ok || v != metrics.InformerIdentityName {
+					t.Errorf("family %s series %v: name label = %q (present %v), want %q", family, pairs, v, ok, metrics.InformerIdentityName)
 				}
 				for _, l := range []string{"group", "version"} {
-					lp, ok := pairs[l]
+					v, ok := pairs[l]
 					if !ok {
-						t.Errorf("family %s series %v: label %q is absent from the dto, want present with empty value", family, labelMap(m.GetLabel()), l)
+						t.Errorf("family %s series %v: label %q is absent from the dto, want present with empty value", family, pairs, l)
 						continue
 					}
-					if lp.GetValue() != "" {
-						t.Errorf("family %s series %v: label %q = %q, want empty (D-05)", family, labelMap(m.GetLabel()), l, lp.GetValue())
+					if v != "" {
+						t.Errorf("family %s series %v: label %q = %q, want empty (D-05)", family, pairs, l, v)
 					}
 				}
 			}

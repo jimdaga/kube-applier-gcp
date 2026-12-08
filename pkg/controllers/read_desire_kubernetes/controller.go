@@ -26,6 +26,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/openshift-online/kube-applier-gcp/internal/database"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/conditions"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/desirestatuswriter"
@@ -193,12 +194,29 @@ func (c *ReadDesireKubernetesController) processNext(ctx context.Context) bool {
 
 // SyncOnce reads the live object from the per-instance informer cache and
 // updates the ReadDesire's status if its KubeContent differs.
-func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
+//
+// Every pass, including early returns and panics, is counted exactly once in
+// kube_applier_sync_total through the deferred RecordSync, with one exception:
+// a pass that returns an error while ctx is cancelled is shutdown noise (the
+// same condition processNext treats as shutdown) and is discarded.
+func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) (retErr error) {
+	var outcome metrics.SyncOutcome
+	defer metrics.RecordSync(metrics.DesireTypeRead, &outcome, &retErr)
+	// Registered after RecordSync, so under LIFO it runs first and can discard
+	// the pass before RecordSync counts it. A nil return or a panic is never
+	// discarded.
+	defer func() {
+		if retErr != nil && ctx.Err() != nil {
+			outcome.Discard()
+		}
+	}()
+
 	if !c.informer.HasSynced() {
 		klog.FromContext(ctx).Info("per-instance informer not yet synced; skipping",
 			"gvr", c.gvr.String(),
 			"namespace", c.target.Namespace,
 			"name", c.target.Name)
+		outcome.Set(metrics.ReasonSkipped)
 		return nil
 	}
 
@@ -206,6 +224,8 @@ func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
 	if database.IsNotFoundError(err) {
 		desire = nil
 	} else if err != nil {
+		// This is the status document, not a spec, so it is a status failure.
+		outcome.Set(metrics.ReasonStatusWriteFailed)
 		return err
 	}
 
@@ -215,25 +235,19 @@ func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
 	}
 	rawObj, exists, err := c.informer.GetStore().GetByKey(storeKey)
 	if err != nil {
-		return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
-			conditions.SetSuccessful(&d.Status.Conditions, fmt.Errorf("read cache: %w", err))
-		})
+		return c.updateStatusWithFailure(ctx, &outcome, fmt.Errorf("read cache: %w", err))
 	}
 
 	var newRaw []byte
 	if exists {
 		obj, ok := rawObj.(*unstructured.Unstructured)
 		if !ok {
-			return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
-				conditions.SetSuccessful(&d.Status.Conditions, conditions.NewPreCheckError(
-					fmt.Errorf("informer cached unexpected type %T", rawObj)))
-			})
+			return c.updateStatusWithFailure(ctx, &outcome, conditions.NewPreCheckError(
+				fmt.Errorf("informer cached unexpected type %T", rawObj)))
 		}
 		newRaw, err = json.Marshal(obj)
 		if err != nil {
-			return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
-				conditions.SetSuccessful(&d.Status.Conditions, fmt.Errorf("marshal observed object: %w", err))
-			})
+			return c.updateStatusWithFailure(ctx, &outcome, fmt.Errorf("marshal observed object: %w", err))
 		}
 	}
 
@@ -242,18 +256,44 @@ func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
 		existingRaw = desire.Status.KubeContent.Raw
 	}
 	if bytes.Equal(newRaw, existingRaw) {
-		return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
+		err := c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, nil)
 		})
+		setWriteOutcome(&outcome, err)
+		return err
 	}
 
-	return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
+	err = c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
 		if newRaw == nil {
 			d.Status.KubeContent = nil
 		} else {
 			d.Status.KubeContent = &runtime.RawExtension{Raw: append([]byte(nil), newRaw...)}
 		}
 		conditions.SetSuccessful(&d.Status.Conditions, nil)
+	})
+	setWriteOutcome(&outcome, err)
+	return err
+}
+
+// setWriteOutcome records the outcome of a status write that follows a
+// successful observation of the target.
+func setWriteOutcome(outcome *metrics.SyncOutcome, writeErr error) {
+	if writeErr != nil {
+		outcome.Set(metrics.ReasonStatusWriteFailed)
+		return
+	}
+	outcome.Set(metrics.ReasonNoErrors)
+}
+
+// updateStatusWithFailure records condErr on the Successful condition and
+// returns the status write result. The metric reason is set from condErr before
+// the write, so a failing write cannot replace it: the pass is counted as the
+// condition-derived failure (D-07) even though the returned error is only the
+// write result, which is nil when the write succeeds.
+func (c *ReadDesireKubernetesController) updateStatusWithFailure(ctx context.Context, outcome *metrics.SyncOutcome, condErr error) error {
+	outcome.Set(metrics.ReasonForError(condErr))
+	return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
+		conditions.SetSuccessful(&d.Status.Conditions, condErr)
 	})
 }
 

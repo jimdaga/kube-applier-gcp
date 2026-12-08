@@ -22,6 +22,7 @@ import (
 
 	controllerutil "github.com/openshift-online/kube-applier-gcp/internal/controllerutils"
 	"github.com/openshift-online/kube-applier-gcp/internal/database"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/conditions"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/desirestatuscleanup"
@@ -237,17 +238,27 @@ func (c *ReadDesireInformerManagingController) processNext(ctx context.Context) 
 
 // SyncOnce reconciles one ReadDesire by ensuring its per-instance controller
 // is running with the desired TargetItem.
-func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key keys.ReadDesireKey) error {
+func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key keys.ReadDesireKey) (retErr error) {
+	var outcome metrics.SyncOutcome
+	defer metrics.RecordSync(metrics.DesireTypeRead, &outcome, &retErr)
+
 	desire, err := c.specFetcher.Fetch(ctx, key)
 	if database.IsNotFoundError(err) {
 		c.stopByKey(key)
-		return c.cleaner.DeleteStatus(ctx, key.Name)
+		if cleanupErr := c.cleaner.DeleteStatus(ctx, key.Name); cleanupErr != nil {
+			outcome.Set(metrics.ReasonStatusWriteFailed)
+			return cleanupErr
+		}
+		outcome.Set(metrics.ReasonSpecDeleted)
+		return nil
 	}
 	if err != nil {
+		outcome.Set(metrics.ReasonSpecFetchFailed)
 		return err
 	}
 	if desire == nil {
 		c.stopByKey(key)
+		outcome.Set(metrics.ReasonSkipped)
 		return nil
 	}
 
@@ -256,6 +267,7 @@ func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key
 	c.mu.Unlock()
 
 	if exists && cur.spec == desire.Spec {
+		outcome.Set(metrics.ReasonSkipped)
 		return nil
 	}
 	if exists {
@@ -264,6 +276,11 @@ func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key
 
 	per, err := c.factory.Build(key, desire.Spec, desire.GetUpdateTime())
 	if err != nil {
+		// The Build failure is recorded in the Successful condition and the
+		// status write result is what SyncOnce returns, so the workqueue does
+		// not retry. The metric still reports the Build-derived reason, and it
+		// is set before the write so a failing write cannot replace it.
+		outcome.Set(metrics.ReasonForError(err))
 		return c.writer.UpdateStatus(ctx, key, func(d *kubeapplier.ReadDesire) {
 			d.SetDocumentID(desire.GetDocumentID())
 			d.Spec = desire.Spec
@@ -284,6 +301,7 @@ func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key
 		per.Run(childCtx)
 	}()
 
+	outcome.Set(metrics.ReasonNoErrors)
 	return nil
 }
 

@@ -295,7 +295,12 @@ func TestManagerSyncOnce_RebuildsOnUpdateTimeOnlyChange(t *testing.T) {
 		t.Fatalf("second SyncOnce: %v", err)
 	}
 
-	<-factory.fakes[0].stopped
+	// Bounded so a skipped rebuild fails the test instead of hanging it.
+	select {
+	case <-factory.fakes[0].stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("first child was not stopped after an UpdateTime-only change")
+	}
 	if len(factory.fakes) != 2 {
 		t.Fatalf("expected 2 factory calls (start, rebuild), got %d", len(factory.fakes))
 	}

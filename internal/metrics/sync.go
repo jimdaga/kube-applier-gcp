@@ -99,6 +99,8 @@ var syncTotal = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 		Help: "Desire reconcile passes by desire_type, result and reason. " +
 			"One increment per SyncOnce call, including informer resyncs, cooldown passes and rate-limited retries, " +
 			"so a failing desire keeps incrementing its error series. " +
+			"desire_type=read is the sum of the read manager and the per-document ReadDesireKubernetes passes, " +
+			"not a document count, and the two cannot be told apart. " +
 			"reason=StatusWriteFailed covers any status-database read or write failure. " +
 			"A ReadDesireKubernetes pass ended by context cancellation is not counted. " +
 			"A ReadDesireKubernetes child whose informer never syncs never reaches SyncOnce and emits no series, " +

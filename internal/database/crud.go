@@ -49,7 +49,9 @@ func (c *firestoreSpecReader[T, PT]) Get(ctx context.Context, documentID string)
 }
 
 func (c *firestoreSpecReader[T, PT]) List(ctx context.Context) ([]*T, error) {
+	start := time.Now()
 	snaps, err := c.col().Documents(ctx).GetAll()
+	metrics.ObserveFirestore(metrics.DatabaseSpecs, metrics.OperationList, start, err)
 	if err != nil {
 		return nil, fmt.Errorf("firestore list %s: %w", c.collection, err)
 	}
@@ -76,7 +78,9 @@ func (c *firestoreDesireCRUD[T, PT]) col() *firestore.CollectionRef {
 }
 
 func (c *firestoreDesireCRUD[T, PT]) Get(ctx context.Context, documentID string) (*T, error) {
+	start := time.Now()
 	snap, err := c.col().Doc(documentID).Get(ctx)
+	metrics.ObserveFirestore(metrics.DatabaseStatus, metrics.OperationGet, start, err)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, NewNotFoundError()
@@ -87,7 +91,9 @@ func (c *firestoreDesireCRUD[T, PT]) Get(ctx context.Context, documentID string)
 }
 
 func (c *firestoreDesireCRUD[T, PT]) List(ctx context.Context) ([]*T, error) {
+	start := time.Now()
 	snaps, err := c.col().Documents(ctx).GetAll()
+	metrics.ObserveFirestore(metrics.DatabaseStatus, metrics.OperationList, start, err)
 	if err != nil {
 		return nil, fmt.Errorf("firestore list %s: %w", c.collection, err)
 	}
@@ -113,7 +119,9 @@ func (c *firestoreDesireCRUD[T, PT]) Create(ctx context.Context, obj *T) (*T, er
 	if err != nil {
 		return nil, fmt.Errorf("firestore create %s/%s: %w", c.collection, docID, err)
 	}
+	start := time.Now()
 	wr, err := c.col().Doc(docID).Create(ctx, data)
+	metrics.ObserveFirestore(metrics.DatabaseStatus, metrics.OperationCreate, start, err)
 	if err != nil {
 		if status.Code(err) == codes.AlreadyExists {
 			return nil, status.Errorf(codes.AlreadyExists, "document %s/%s already exists", c.collection, docID)
@@ -176,7 +184,9 @@ func (c *firestoreDesireCRUD[T, PT]) Replace(ctx context.Context, obj *T) (*T, e
 }
 
 func (c *firestoreDesireCRUD[T, PT]) Delete(ctx context.Context, documentID string) error {
+	start := time.Now()
 	_, err := c.col().Doc(documentID).Delete(ctx)
+	metrics.ObserveFirestore(metrics.DatabaseStatus, metrics.OperationDelete, start, err)
 	if err != nil {
 		return fmt.Errorf("firestore delete %s/%s: %w", c.collection, documentID, err)
 	}

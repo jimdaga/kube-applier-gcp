@@ -3,6 +3,7 @@
 package conditions
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,7 +28,8 @@ func NewPreCheckError(err error) error { return &PreCheckError{Err: err} }
 
 // SetSuccessful records the result of a single sync attempt.
 //   - nil err          -> Successful=True, reason=NoErrors
-//   - *PreCheckError   -> Successful=False, reason=PreCheckFailed
+//   - *PreCheckError   -> Successful=False, reason=PreCheckFailed (matched with
+//     errors.As, so a wrapped *PreCheckError classifies the same way)
 //   - any other err    -> Successful=False, reason=KubeAPIError
 func SetSuccessful(conds *[]metav1.Condition, err error) {
 	if err == nil {
@@ -40,7 +42,8 @@ func SetSuccessful(conds *[]metav1.Condition, err error) {
 		return
 	}
 	reason := kubeapplier.ConditionReasonKubeAPIError
-	if _, ok := err.(*PreCheckError); ok {
+	var preCheck *PreCheckError
+	if errors.As(err, &preCheck) {
 		reason = kubeapplier.ConditionReasonPreCheckFailed
 	}
 	meta.SetStatusCondition(conds, metav1.Condition{

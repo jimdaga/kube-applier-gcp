@@ -226,9 +226,14 @@ func TestReasonForError(t *testing.T) {
 		})
 	}
 
-	// For the unwrapped shapes the controllers produce, the metric reason must
-	// equal the reason conditions.SetSuccessful writes into the condition.
-	for _, err := range []error{conditions.NewPreCheckError(base), base} {
+	// The metric reason must equal the reason conditions.SetSuccessful writes
+	// into the condition, for wrapped and unwrapped errors alike.
+	for _, err := range []error{
+		conditions.NewPreCheckError(base),
+		fmt.Errorf("wrap: %w", conditions.NewPreCheckError(base)),
+		base,
+		fmt.Errorf("wrap: %w", base),
+	} {
 		var conds []metav1.Condition
 		conditions.SetSuccessful(&conds, err)
 		if len(conds) != 1 {

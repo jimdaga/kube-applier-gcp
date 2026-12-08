@@ -2,6 +2,7 @@ package conditions
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -46,6 +47,15 @@ func TestSetSuccessful_PreCheckError(t *testing.T) {
 	}
 	if c.Message != "bad gvr" {
 		t.Errorf("message: got %s, want bad gvr", c.Message)
+	}
+}
+
+func TestSetSuccessful_WrappedPreCheckError(t *testing.T) {
+	var conds []metav1.Condition
+	SetSuccessful(&conds, fmt.Errorf("wrap: %w", NewPreCheckError(errors.New("bad gvr"))))
+
+	if got := conds[0].Reason; got != kubeapplier.ConditionReasonPreCheckFailed {
+		t.Errorf("reason: got %s, want %s", got, kubeapplier.ConditionReasonPreCheckFailed)
 	}
 }
 

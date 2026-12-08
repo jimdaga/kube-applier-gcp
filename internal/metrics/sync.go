@@ -160,8 +160,8 @@ func RecordSync(desireType DesireType, outcome *SyncOutcome, errp *error) {
 
 // ReasonForError classifies a reconcile error: ReasonPreCheckFailed when it is
 // or wraps a *conditions.PreCheckError, ReasonKubeAPIError otherwise. It never
-// inspects error text. It agrees with conditions.SetSuccessful for every error
-// the controllers produce today, because they pass PreCheckErrors unwrapped.
+// inspects error text. It agrees with conditions.SetSuccessful by construction,
+// because both classify with errors.As.
 func ReasonForError(err error) Reason {
 	var preCheck *conditions.PreCheckError
 	if errors.As(err, &preCheck) {

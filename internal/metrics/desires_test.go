@@ -383,3 +383,218 @@ func TestDesireCollector_UnknownTypeDropped(t *testing.T) {
 		t.Errorf("unknown desire type emitted lag %v", got)
 	}
 }
+
+// --- Convergence Lag Tests ---
+
+// newLagRegistry is newTestRegistry that also returns the fake clock, so a test
+// can advance time between gathers.
+func newLagRegistry(
+	t *testing.T, now time.Time, sources ...DesireSource,
+) (*prometheus.Registry, *clocktesting.FakePassiveClock) {
+	t.Helper()
+	clock := clocktesting.NewFakePassiveClock(now)
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(NewDesireCollector(clock, sources...))
+	return reg, clock
+}
+
+// lagOf gathers reg and returns the lag of desire type dt, failing the test when
+// the series is absent.
+func lagOf(t *testing.T, reg prometheus.Gatherer, dt DesireType) float64 {
+	t.Helper()
+	got, ok := metricstest.GaugeSnapshotFrom(t, reg, lagFamily)[lagKey(dt)]
+	if !ok {
+		t.Fatalf("no lag series for %s", dt)
+	}
+	return got
+}
+
+func TestConvergenceLag_GrowsWhilePending(t *testing.T) {
+	spec := SpecView{DocumentID: "a", UpdateTime: t0}
+	reg, clock := newLagRegistry(t, t0.Add(30*time.Second),
+		testSource(DesireTypeApply, []SpecView{spec}, nil, true))
+
+	for _, step := range []struct {
+		now  time.Time
+		want float64
+	}{
+		{t0.Add(30 * time.Second), 30},
+		{t0.Add(75 * time.Second), 75},
+	} {
+		clock.SetTime(step.now)
+		if got := lagOf(t, reg, DesireTypeApply); got != step.want {
+			t.Errorf("lag at %v = %v, want %v", step.now.Sub(t0), got, step.want)
+		}
+		// The no-status desire is in no state while its lag is counted, on the
+		// same gather.
+		counts := metricstest.GaugeSnapshotFrom(t, reg, desiresFamily)
+		for _, state := range []DesireState{DesireStateSuccessful, DesireStateFailing, DesireStateDegraded} {
+			if got := counts[desireKey(DesireTypeApply, state)]; got != 0 {
+				t.Errorf("apply %s = %v at %v, want 0 for a desire with no status", state, got, step.now.Sub(t0))
+			}
+		}
+	}
+}
+
+func TestConvergenceLag_ResetsOnConvergence(t *testing.T) {
+	spec := SpecView{DocumentID: "a", UpdateTime: t0}
+	status := map[string]StatusSummary{}
+	reg, _ := newLagRegistry(t, t0.Add(time.Minute),
+		testSource(DesireTypeApply, []SpecView{spec}, status, true))
+
+	if got := lagOf(t, reg, DesireTypeApply); got != 60 {
+		t.Fatalf("lag before convergence = %v, want 60", got)
+	}
+	status["a"] = StatusSummary{ObservedDesireUpdateTime: spec.UpdateTime, State: DesireStateSuccessful}
+	if got := lagOf(t, reg, DesireTypeApply); got != 0 {
+		t.Errorf("lag after convergence = %v, want 0", got)
+	}
+}
+
+func TestConvergenceLag_Adjacency(t *testing.T) {
+	spec := SpecView{DocumentID: "a", UpdateTime: t0}
+	for _, tc := range []struct {
+		name     string
+		observed time.Time
+		want     float64
+	}{
+		{"observed equals UpdateTime", t0, 0},
+		{"observed one nanosecond before UpdateTime", t0.Add(-time.Nanosecond), 60},
+		{"observed after UpdateTime", t0.Add(time.Nanosecond), 0},
+		{"observed long after UpdateTime", t0.Add(time.Hour), 0},
+		{"observed zero time", time.Time{}, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := map[string]StatusSummary{
+				"a": {ObservedDesireUpdateTime: tc.observed, State: DesireStateSuccessful},
+			}
+			reg, _ := newLagRegistry(t, t0.Add(time.Minute),
+				testSource(DesireTypeApply, []SpecView{spec}, status, true))
+			if got := lagOf(t, reg, DesireTypeApply); got != tc.want {
+				t.Errorf("lag = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConvergenceLag_OldestPendingWins(t *testing.T) {
+	now := t0.Add(time.Hour)
+	specs := []SpecView{
+		{DocumentID: "a", UpdateTime: now.Add(-10 * time.Second)},
+		{DocumentID: "b", UpdateTime: now.Add(-50 * time.Second)},
+		{DocumentID: "c", UpdateTime: now.Add(-20 * time.Second)},
+	}
+	permutations := [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+	for _, perm := range permutations {
+		ordered := make([]SpecView, 0, len(specs))
+		for _, i := range perm {
+			ordered = append(ordered, specs[i])
+		}
+		reg, _ := newLagRegistry(t, now, testSource(DesireTypeApply, ordered, nil, true))
+		if got := lagOf(t, reg, DesireTypeApply); got != 50 {
+			t.Errorf("order %v: lag = %v, want 50", perm, got)
+		}
+	}
+}
+
+func TestConvergenceLag_IndependentOfState(t *testing.T) {
+	for _, state := range []DesireState{DesireStateFailing, DesireStateDegraded} {
+		t.Run(string(state), func(t *testing.T) {
+			spec := SpecView{DocumentID: "a", UpdateTime: t0}
+			status := map[string]StatusSummary{
+				"a": {ObservedDesireUpdateTime: spec.UpdateTime, State: state},
+			}
+			reg, _ := newLagRegistry(t, t0.Add(time.Minute),
+				testSource(DesireTypeApply, []SpecView{spec}, status, true))
+			if got := lagOf(t, reg, DesireTypeApply); got != 0 {
+				t.Errorf("lag of a %s desire that observed the current spec = %v, want 0", state, got)
+			}
+			counts := metricstest.GaugeSnapshotFrom(t, reg, desiresFamily)
+			if got := counts[desireKey(DesireTypeApply, state)]; got != 1 {
+				t.Errorf("apply %s = %v, want 1", state, got)
+			}
+		})
+	}
+}
+
+func TestConvergenceLag_NegativeClamped(t *testing.T) {
+	now := t0.Add(time.Minute)
+	spec := SpecView{DocumentID: "a", UpdateTime: now.Add(5 * time.Second)}
+	reg, _ := newLagRegistry(t, now, testSource(DesireTypeApply, []SpecView{spec}, nil, true))
+	if got := lagOf(t, reg, DesireTypeApply); got != 0 {
+		t.Errorf("lag with a spec UpdateTime 5s in the future = %v, want 0", got)
+	}
+}
+
+func TestConvergenceLag_ZeroUpdateTimeIgnored(t *testing.T) {
+	spec := SpecView{DocumentID: "a"}
+	reg, _ := newLagRegistry(t, t0, testSource(DesireTypeApply, []SpecView{spec}, nil, true))
+	if got := lagOf(t, reg, DesireTypeApply); got != 0 {
+		t.Errorf("lag of a pending spec with zero UpdateTime = %v, want 0", got)
+	}
+}
+
+func TestConvergenceLag_EmptyReady(t *testing.T) {
+	reg, _ := newLagRegistry(t, t0, testSource(DesireTypeApply, nil, nil, true))
+	if got := lagOf(t, reg, DesireTypeApply); got != 0 {
+		t.Errorf("lag of a ready type with no specs = %v, want 0", got)
+	}
+}
+
+func TestConvergenceLag_PerTypeIndependent(t *testing.T) {
+	now := t0.Add(time.Hour)
+	pending := []SpecView{{DocumentID: "a", UpdateTime: now.Add(-45 * time.Second)}}
+	converged := []SpecView{{DocumentID: "x", UpdateTime: now.Add(-30 * time.Second)}}
+	status := map[string]StatusSummary{
+		"x": {ObservedDesireUpdateTime: now.Add(-30 * time.Second), State: DesireStateSuccessful},
+	}
+	reg, _ := newLagRegistry(t, now,
+		testSource(DesireTypeApply, pending, nil, true),
+		testSource(DesireTypeDelete, converged, status, true),
+		testSource(DesireTypeRead, nil, nil, true),
+	)
+	got := metricstest.GaugeSnapshotFrom(t, reg, lagFamily)
+	want := map[string]float64{
+		lagKey(DesireTypeApply): 45, lagKey(DesireTypeDelete): 0, lagKey(DesireTypeRead): 0,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("lag = %v, want %v", got, want)
+	}
+}
+
+func TestConvergenceLag_Idempotent(t *testing.T) {
+	specs := []SpecView{
+		{DocumentID: "a", UpdateTime: t0}, {DocumentID: "b", UpdateTime: t0.Add(5 * time.Second)},
+	}
+	status := map[string]StatusSummary{
+		"b": {ObservedDesireUpdateTime: t0.Add(5 * time.Second), State: DesireStateSuccessful},
+	}
+	reg, _ := newLagRegistry(t, t0.Add(time.Minute), testSource(DesireTypeApply, specs, status, true))
+
+	first := metricstest.GaugeSnapshotFrom(t, reg, lagFamily)
+	second := metricstest.GaugeSnapshotFrom(t, reg, lagFamily)
+	if !maps.Equal(first, second) {
+		t.Errorf("two gathers at the same instant differ: %v vs %v", first, second)
+	}
+	if got := first[lagKey(DesireTypeApply)]; got != 60 {
+		t.Errorf("lag = %v, want 60", got)
+	}
+	if _, found := status["a"]; found || len(status) != 1 {
+		t.Errorf("scraping changed the status map: %v", status)
+	}
+}
+
+func TestConvergenceLag_NotReadyAbsent(t *testing.T) {
+	spec := []SpecView{{DocumentID: "a", UpdateTime: t0}}
+	reg, _ := newLagRegistry(t, t0.Add(time.Minute),
+		testSource(DesireTypeApply, spec, nil, true),
+		testSource(DesireTypeDelete, spec, nil, false),
+	)
+	got := metricstest.GaugeSnapshotFrom(t, reg, lagFamily)
+	if _, ok := got[lagKey(DesireTypeDelete)]; ok {
+		t.Errorf("not-ready delete type has a lag series: %v", got)
+	}
+	if got[lagKey(DesireTypeApply)] != 60 {
+		t.Errorf("ready apply lag = %v, want 60", got[lagKey(DesireTypeApply)])
+	}
+}

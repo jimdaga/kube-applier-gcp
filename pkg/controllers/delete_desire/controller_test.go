@@ -23,6 +23,7 @@ import (
 	"github.com/openshift-online/kube-applier-gcp/internal/controllerutils"
 	"github.com/openshift-online/kube-applier-gcp/internal/database"
 	"github.com/openshift-online/kube-applier-gcp/internal/database/listertesting"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/conditions"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/desirestatuscleanup"
@@ -115,10 +116,13 @@ func TestEvaluate_TargetAbsent(t *testing.T) {
 
 	d := newDeleteDesire(t, "cm1", configMapTarget("cm1"))
 	c := &DeleteDesireController{dyn: dyn}
-	mutate, evalErr := c.evaluate(ctx, d)
+	mutate, reason, evalErr := c.evaluate(ctx, d)
 
 	if evalErr != nil {
 		t.Fatalf("evaluate returned error: %v", evalErr)
+	}
+	if reason != metrics.ReasonNoErrors {
+		t.Errorf("reason = %q, want %q", reason, metrics.ReasonNoErrors)
 	}
 	mutate(d)
 	assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionTrue, "")
@@ -142,9 +146,12 @@ func TestEvaluate_Target404Race(t *testing.T) {
 
 	d := newDeleteDesire(t, "cm1", configMapTarget("cm1"))
 	c := &DeleteDesireController{dyn: dyn}
-	mutate, evalErr := c.evaluate(ctx, d)
+	mutate, reason, evalErr := c.evaluate(ctx, d)
 	if evalErr != nil {
 		t.Fatalf("evaluate returned unexpected error: %v", evalErr)
+	}
+	if reason != metrics.ReasonNoErrors {
+		t.Errorf("reason = %q, want %q", reason, metrics.ReasonNoErrors)
 	}
 	mutate(d)
 	assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionTrue, "")
@@ -159,9 +166,12 @@ func TestEvaluate_AlreadyTerminating(t *testing.T) {
 
 	d := newDeleteDesire(t, "cm1", configMapTarget("cm1"))
 	c := &DeleteDesireController{dyn: dyn}
-	mutate, evalErr := c.evaluate(ctx, d)
+	mutate, reason, evalErr := c.evaluate(ctx, d)
 	if evalErr != nil {
 		t.Fatalf("evaluate returned unexpected error: %v", evalErr)
+	}
+	if reason != metrics.ReasonWaitingForDeletion {
+		t.Errorf("reason = %q, want %q", reason, metrics.ReasonWaitingForDeletion)
 	}
 	mutate(d)
 	assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionFalse, kubeapplier.ConditionReasonWaitingForDeletion)
@@ -185,9 +195,12 @@ func TestEvaluate_DeleteSucceeds_Terminating(t *testing.T) {
 
 	d := newDeleteDesire(t, "cm1", configMapTarget("cm1"))
 	c := &DeleteDesireController{dyn: dyn}
-	mutate, evalErr := c.evaluate(ctx, d)
+	mutate, reason, evalErr := c.evaluate(ctx, d)
 	if evalErr != nil {
 		t.Fatalf("evaluate returned unexpected error: %v", evalErr)
+	}
+	if reason != metrics.ReasonWaitingForDeletion {
+		t.Errorf("reason = %q, want %q", reason, metrics.ReasonWaitingForDeletion)
 	}
 	mutate(d)
 	assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionFalse, kubeapplier.ConditionReasonWaitingForDeletion)
@@ -212,9 +225,12 @@ func TestEvaluate_DeleteSucceeds_ImmediateGone(t *testing.T) {
 
 	d := newDeleteDesire(t, "cm1", configMapTarget("cm1"))
 	c := &DeleteDesireController{dyn: dyn}
-	mutate, evalErr := c.evaluate(ctx, d)
+	mutate, reason, evalErr := c.evaluate(ctx, d)
 	if evalErr != nil {
 		t.Fatalf("evaluate returned unexpected error: %v", evalErr)
+	}
+	if reason != metrics.ReasonNoErrors {
+		t.Errorf("reason = %q, want %q", reason, metrics.ReasonNoErrors)
 	}
 	mutate(d)
 	assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionTrue, "")
@@ -235,10 +251,13 @@ func TestEvaluate_DeleteReturns500(t *testing.T) {
 
 	d := newDeleteDesire(t, "cm1", configMapTarget("cm1"))
 	c := &DeleteDesireController{dyn: dyn}
-	mutate, evalErr := c.evaluate(ctx, d)
+	mutate, reason, evalErr := c.evaluate(ctx, d)
 
 	if evalErr == nil {
 		t.Fatal("expected error from evaluate")
+	}
+	if reason != metrics.ReasonKubeAPIError {
+		t.Errorf("reason = %q, want %q", reason, metrics.ReasonKubeAPIError)
 	}
 	mutate(d)
 	assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionFalse, kubeapplier.ConditionReasonKubeAPIError)
@@ -257,10 +276,13 @@ func TestEvaluate_GetReturns500(t *testing.T) {
 
 	d := newDeleteDesire(t, "cm1", configMapTarget("cm1"))
 	c := &DeleteDesireController{dyn: dyn}
-	mutate, evalErr := c.evaluate(ctx, d)
+	mutate, reason, evalErr := c.evaluate(ctx, d)
 
 	if evalErr == nil {
 		t.Fatal("expected error from evaluate")
+	}
+	if reason != metrics.ReasonKubeAPIError {
+		t.Errorf("reason = %q, want %q", reason, metrics.ReasonKubeAPIError)
 	}
 	mutate(d)
 	assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionFalse, kubeapplier.ConditionReasonKubeAPIError)
@@ -281,13 +303,16 @@ func TestEvaluate_PreCheck_MissingFields(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newDeleteDesire(t, "cm1", tt.target)
-			mutate, evalErr := c.evaluate(ctx, d)
+			mutate, reason, evalErr := c.evaluate(ctx, d)
 			if evalErr == nil {
 				t.Fatal("expected error")
 			}
 			var preCheck *conditions.PreCheckError
 			if !errors.As(evalErr, &preCheck) {
 				t.Errorf("expected PreCheckError, got %T: %v", evalErr, evalErr)
+			}
+			if reason != metrics.ReasonPreCheckFailed {
+				t.Errorf("reason = %q, want %q", reason, metrics.ReasonPreCheckFailed)
 			}
 			mutate(d)
 			assertCondition(t, d.Status.Conditions, kubeapplier.ConditionTypeSuccessful, metav1.ConditionFalse, kubeapplier.ConditionReasonPreCheckFailed)

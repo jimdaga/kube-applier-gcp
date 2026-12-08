@@ -30,6 +30,8 @@ type statusDesire[T any] interface {
 type entry struct {
 	summary          metrics.StatusSummary
 	statusUpdateTime time.Time
+	// seq is the cache sequence number at which the entry was written.
+	seq uint64
 }
 
 // CRUD decorates a status database.ResourceCRUD, recording a summary of every
@@ -42,6 +44,19 @@ type CRUD[T any, PT statusDesire[T]] struct {
 	mu      sync.RWMutex
 	entries map[string]entry
 	seeded  atomic.Bool
+
+	// Removals are ordered against reads with a sequence number. seq is bumped
+	// on every mutation. A read (Get, List, Replace) registers the seq it started
+	// at in active; a removal made while any read is in flight leaves a tombstone
+	// holding the seq of the removal. A read result that arrives after a removal
+	// that happened after the read started is stale and must not undo it, and a
+	// NotFound must not remove an entry written after the read started.
+	// Tombstones are dropped as soon as no in-flight read predates them, so the
+	// bookkeeping is bounded by the reads in flight, not by the desires ever
+	// deleted. All three fields are guarded by mu.
+	seq        uint64
+	active     map[uint64]int
+	tombstones map[string]uint64
 }
 
 var _ database.ResourceCRUD[kubeapplier.ApplyDesire] = (*CRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire])(nil)
@@ -63,12 +78,63 @@ func NewCRUD[T any, PT statusDesire[T]](
 		desireType: desireType,
 		statusOf:   statusOf,
 		entries:    map[string]entry{},
+		active:     map[uint64]int{},
+		tombstones: map[string]uint64{},
 	}
 }
 
-// upsert records obj's summary unless a newer status document is already
-// stored, so a slow older Get cannot overwrite a newer Replace.
+// beginRead registers an in-flight read and returns the sequence number it
+// started at. Every beginRead is paired with an endRead of the same value.
+func (c *CRUD[T, PT]) beginRead() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.active[c.seq]++
+	return c.seq
+}
+
+// endRead unregisters a read and forgets the tombstones no remaining read can
+// still be misled by.
+func (c *CRUD[T, PT]) endRead(start uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active[start]--; c.active[start] <= 0 {
+		delete(c.active, start)
+	}
+	if len(c.tombstones) == 0 {
+		return
+	}
+	if len(c.active) == 0 {
+		clear(c.tombstones)
+		return
+	}
+	oldest := ^uint64(0)
+	for s := range c.active {
+		oldest = min(oldest, s)
+	}
+	for id, at := range c.tombstones {
+		if at <= oldest {
+			delete(c.tombstones, id)
+		}
+	}
+}
+
+// upsert records the summary of obj, the result of this process's own write or
+// of a read that is not ordered against removals. See upsertRead.
 func (c *CRUD[T, PT]) upsert(obj *T) {
+	c.record(obj, 0, false)
+}
+
+// upsertRead records the summary of obj, a document returned by a read that
+// started at sequence number start. It is dropped if the document was removed
+// after that point, because the read result is then older than the removal.
+func (c *CRUD[T, PT]) upsertRead(obj *T, start uint64) {
+	c.record(obj, start, true)
+}
+
+// record stores obj's summary unless a newer status document is already stored,
+// so a slow older Get cannot overwrite a newer Replace. With checkRemoved it
+// also refuses a document removed after start.
+func (c *CRUD[T, PT]) record(obj *T, start uint64, checkRemoved bool) {
 	if obj == nil {
 		return
 	}
@@ -82,42 +148,78 @@ func (c *CRUD[T, PT]) upsert(obj *T) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if checkRemoved {
+		if removedAt, ok := c.tombstones[id]; ok && removedAt > start {
+			return
+		}
+	}
 	if prev, ok := c.entries[id]; ok && updated.Before(prev.statusUpdateTime) {
 		return
 	}
+	c.seq++
 	c.entries[id] = entry{
 		summary:          metrics.StatusSummary{ObservedDesireUpdateTime: observed, State: state},
 		statusUpdateTime: updated,
+		seq:              c.seq,
 	}
 }
 
+// removeLocked drops the entry of documentID and, while any read is in flight,
+// remembers the removal. The caller holds mu.
+func (c *CRUD[T, PT]) removeLocked(documentID string) {
+	c.seq++
+	delete(c.entries, documentID)
+	if len(c.active) > 0 {
+		c.tombstones[documentID] = c.seq
+	}
+}
+
+// remove records an authoritative removal, such as this process deleting the
+// document.
 func (c *CRUD[T, PT]) remove(documentID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.entries, documentID)
+	c.removeLocked(documentID)
+}
+
+// removeIfNotNewer records a removal reported by a read that started at
+// sequence number start. An entry written after that point is newer than what
+// the read saw, so it is kept.
+func (c *CRUD[T, PT]) removeIfNotNewer(documentID string, start uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[documentID]; ok && e.seq > start {
+		return
+	}
+	c.removeLocked(documentID)
 }
 
 // Get implements database.ResourceCRUD.
 func (c *CRUD[T, PT]) Get(ctx context.Context, documentID string) (*T, error) {
+	start := c.beginRead()
+	defer c.endRead(start)
 	obj, err := c.inner.Get(ctx, documentID)
 	switch {
 	case err == nil:
-		c.upsert(obj)
+		c.upsertRead(obj, start)
 	case database.IsNotFoundError(err):
-		c.remove(documentID)
+		c.removeIfNotNewer(documentID, start)
 	}
 	return obj, err
 }
 
 // List implements database.ResourceCRUD. A successful List seeds the cache; it
-// never prunes, because pruning would race with concurrent writes.
+// never prunes, because pruning would race with concurrent writes. A document
+// removed after the List started is not brought back by its snapshot.
 func (c *CRUD[T, PT]) List(ctx context.Context) ([]*T, error) {
+	start := c.beginRead()
+	defer c.endRead(start)
 	items, err := c.inner.List(ctx)
 	if err != nil {
 		return items, err
 	}
 	for _, item := range items {
-		c.upsert(item)
+		c.upsertRead(item, start)
 	}
 	c.seeded.Store(true)
 	return items, nil
@@ -132,12 +234,18 @@ func (c *CRUD[T, PT]) Create(ctx context.Context, obj *T) (*T, error) {
 	return created, err
 }
 
-// Replace implements database.ResourceCRUD. A failed Replace, including a
-// precondition failure, leaves the cache unchanged.
+// Replace implements database.ResourceCRUD. A NotFound means the document is
+// gone, so its entry is dropped unless a newer one was written meanwhile. Any
+// other failure, including a precondition failure, leaves the cache unchanged.
 func (c *CRUD[T, PT]) Replace(ctx context.Context, obj *T) (*T, error) {
+	start := c.beginRead()
+	defer c.endRead(start)
 	replaced, err := c.inner.Replace(ctx, obj)
-	if err == nil {
+	switch {
+	case err == nil:
 		c.upsert(replaced)
+	case database.IsNotFoundError(err) && obj != nil:
+		c.removeIfNotNewer(PT(obj).GetDocumentID(), start)
 	}
 	return replaced, err
 }

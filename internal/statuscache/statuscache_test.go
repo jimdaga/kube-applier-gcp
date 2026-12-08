@@ -45,20 +45,34 @@ type faultyCRUD[T any] struct {
 	replaceObj *T
 	replaceErr error
 	deleteErr  error
+
+	// afterGet and afterList run after the call has taken its snapshot and before
+	// it returns, with no lock held, so a test can interleave another operation
+	// with a slow in-flight read.
+	afterGet  func()
+	afterList func()
 }
 
 var _ database.ResourceCRUD[kubeapplier.ApplyDesire] = (*faultyCRUD[kubeapplier.ApplyDesire])(nil)
 
 func (f *faultyCRUD[T]) Get(context.Context, string) (*T, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.getObj, f.getErr
+	obj, err, hook := f.getObj, f.getErr, f.afterGet
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return obj, err
 }
 
 func (f *faultyCRUD[T]) List(context.Context) ([]*T, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.listObjs, f.listErr
+	objs, err, hook := f.listObjs, f.listErr, f.afterList
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return objs, err
 }
 
 func (f *faultyCRUD[T]) Create(context.Context, *T) (*T, error) {
@@ -351,6 +365,135 @@ func TestStatusCache_StaleGetDoesNotOverwrite(t *testing.T) {
 		t.Fatalf("newer Get: %v", err)
 	}
 	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t3, State: metrics.DesireStateSuccessful})
+}
+
+// --- Removal Ordering Tests ---
+
+// A status List that started before a document was deleted carries that
+// document in its snapshot. It must not bring the deleted document back.
+func TestStatusCache_DeleteDuringListNotResurrected(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		listObjs: []*kubeapplier.ApplyDesire{
+			applyStatus("gone", t1, t1, succeeded()),
+			applyStatus("kept", t1, t1, failed()),
+		},
+	}
+	c := newApplyCache(inner)
+	inner.afterList = func() {
+		if err := c.Delete(ctx, "gone"); err != nil {
+			t.Errorf("Delete: %v", err)
+		}
+	}
+
+	if _, err := c.List(ctx); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	wantAbsent(t, c, "gone")
+	wantSummary(t, c, "kept", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateFailing})
+	if !c.Seeded() {
+		t.Error("Seeded() = false after a successful List")
+	}
+}
+
+// The same ordering applies to a Get in flight while the document is deleted,
+// and to a NotFound Get that is the removal itself.
+func TestStatusCache_DeleteDuringGetNotResurrected(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{getObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	inner.afterGet = func() {
+		if err := c.Delete(ctx, "a"); err != nil {
+			t.Errorf("Delete: %v", err)
+		}
+	}
+
+	if _, err := c.Get(ctx, "a"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	wantAbsent(t, c, "a")
+}
+
+func TestStatusCache_NotFoundGetKeepsNewerEntry(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		getErr:    database.NewNotFoundError(),
+		createObj: applyStatus("a", t2, t2, succeeded()),
+	}
+	c := newApplyCache(inner)
+	// The document is created while the Get that will report NotFound is in
+	// flight, so the NotFound is older than the entry and must not remove it.
+	inner.afterGet = func() {
+		if _, err := c.Create(ctx, applyStatus("a", time.Time{}, t2, succeeded())); err != nil {
+			t.Errorf("Create: %v", err)
+		}
+	}
+
+	if _, err := c.Get(ctx, "a"); !database.IsNotFoundError(err) {
+		t.Fatalf("Get error = %v, want NotFound", err)
+	}
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateSuccessful})
+}
+
+func TestStatusCache_ReplaceNotFoundRemoves(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	if _, err := c.Create(ctx, applyStatus("a", t1, t1, succeeded())); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	inner.replaceErr = database.NewNotFoundError()
+	if _, err := c.Replace(ctx, applyStatus("a", t1, t2, failed())); !database.IsNotFoundError(err) {
+		t.Fatalf("Replace error = %v, want NotFound passed through", err)
+	}
+	wantAbsent(t, c, "a")
+}
+
+// Removals made while no read is in flight must not be remembered, and the ones
+// made during a read must be forgotten when it finishes, so ordering state stays
+// bounded by the reads in flight and not by the desires ever deleted.
+func TestStatusCache_RemovalOrderingStateIsBounded(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		listObjs:  []*kubeapplier.ApplyDesire{applyStatus("x", t1, t1, succeeded())},
+		createObj: applyStatus("y", t1, t1, succeeded()),
+	}
+	c := newApplyCache(inner)
+	if _, err := c.Create(ctx, applyStatus("y", t1, t1, succeeded())); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := c.Delete(ctx, "y"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if len(c.tombstones) != 0 || len(c.active) != 0 {
+		t.Fatalf("idle cache holds %d tombstones and %d reads, want none", len(c.tombstones), len(c.active))
+	}
+
+	inner.afterList = func() {
+		if err := c.Delete(ctx, "x"); err != nil {
+			t.Errorf("Delete: %v", err)
+		}
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+		if len(c.tombstones) != 1 {
+			t.Errorf("mid-read cache holds %d tombstones, want 1", len(c.tombstones))
+		}
+	}
+	if _, err := c.List(ctx); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(c.tombstones) != 0 || len(c.active) != 0 {
+		t.Fatalf("idle cache holds %d tombstones and %d reads, want none", len(c.tombstones), len(c.active))
+	}
+
+	// With the ordering state gone, a later List is free to bring the document
+	// back, because the document may have been re-created meanwhile.
+	inner.afterList = nil
+	if _, err := c.List(ctx); err != nil {
+		t.Fatalf("second List: %v", err)
+	}
+	wantSummary(t, c, "x", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
 }
 
 func TestStatusCache_PassThrough(t *testing.T) {

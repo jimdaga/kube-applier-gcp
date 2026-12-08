@@ -51,12 +51,23 @@ type familySpec struct {
 	labels []string
 }
 
-// wantFamilies is the explicit contract of what /metrics exports. Label names
-// are sorted. Extra families in the gather are tolerated; renaming, retyping or
-// relabelling a pinned family is not.
-var wantFamilies = []familySpec{
+// projectFamilies is the strict contract for the families this project owns.
+// Label names are sorted. Extra families in the gather are tolerated; renaming,
+// retyping or relabelling a pinned family is not. A failure here is always a
+// regression in this repository.
+var projectFamilies = []familySpec{
 	{"kube_applier_health", "GAUGE", nil},
+	{"kube_applier_sync_total", "COUNTER", []string{"desire_type", "reason", "result"}},
+}
 
+// upgradeTripwireFamilies pins families owned by k8s.io/component-base and
+// client-go (the workqueue, leader-election and rest-client providers). They
+// exist to prove the provider blank import in kube_applier.go is installed
+// and to flag, in review, that a dependency bump changed what /metrics
+// exports (REGR-01). A failure here after a Renovate bump of component-base or
+// client-go is expected: review the upstream change, then update this table
+// deliberately. It does not by itself indicate a bug in this repository.
+var upgradeTripwireFamilies = []familySpec{
 	{"leader_election_master_status", "GAUGE", []string{"name"}},
 	{"leader_election_slowpath_total", "COUNTER", []string{"name"}},
 
@@ -82,8 +93,6 @@ var wantFamilies = []familySpec{
 	{"workqueue_retries_total", "COUNTER", []string{"name"}},
 	{"workqueue_unfinished_work_seconds", "GAUGE", []string{"name"}},
 	{"workqueue_work_duration_seconds", "HISTOGRAM", []string{"name"}},
-
-	{"kube_applier_sync_total", "COUNTER", []string{"desire_type", "reason", "result"}},
 }
 
 // allowedWorkqueueNames is the complete set of workqueue name label values the
@@ -277,7 +286,22 @@ func listWithOneRetry() error {
 	return nil
 }
 
-func TestMetricsExposition_PinnedFamilies(t *testing.T) {
+func TestMetricsExposition_ProjectFamilies(t *testing.T) {
+	assertFamilies(t, projectFamilies, "")
+}
+
+// TestMetricsExposition_UpgradeTripwire fails when a component-base or
+// client-go bump changes the shape of a third-party family served on /metrics.
+// See upgradeTripwireFamilies before "fixing" a failure here.
+func TestMetricsExposition_UpgradeTripwire(t *testing.T) {
+	assertFamilies(t, upgradeTripwireFamilies,
+		" (upgrade tripwire: if k8s.io/component-base or client-go was just bumped, review the upstream metric change and update upgradeTripwireFamilies)")
+}
+
+// assertFamilies checks each spec against the real legacyregistry gather.
+// hint is appended to every failure message.
+func assertFamilies(t *testing.T, specs []familySpec, hint string) {
+	t.Helper()
 	exerciseMetricSources(t)
 
 	mfs, err := legacyregistry.DefaultGatherer.Gather()
@@ -289,15 +313,15 @@ func TestMetricsExposition_PinnedFamilies(t *testing.T) {
 		got[mf.GetName()] = i
 	}
 
-	for _, want := range wantFamilies {
+	for _, want := range specs {
 		idx, ok := got[want.name]
 		if !ok {
-			t.Errorf("family %q is missing from /metrics", want.name)
+			t.Errorf("family %q is missing from /metrics%s", want.name, hint)
 			continue
 		}
 		mf := mfs[idx]
 		if typ := mf.GetType().String(); typ != want.typ {
-			t.Errorf("family %q has type %s, want %s", want.name, typ, want.typ)
+			t.Errorf("family %q has type %s, want %s%s", want.name, typ, want.typ, hint)
 		}
 		wantLabels := slices.Clone(want.labels)
 		sort.Strings(wantLabels)
@@ -308,7 +332,7 @@ func TestMetricsExposition_PinnedFamilies(t *testing.T) {
 			}
 			sort.Strings(gotLabels)
 			if !slices.Equal(gotLabels, wantLabels) {
-				t.Errorf("family %q has label names %v, want %v", want.name, gotLabels, wantLabels)
+				t.Errorf("family %q has label names %v, want %v%s", want.name, gotLabels, wantLabels, hint)
 				break
 			}
 		}

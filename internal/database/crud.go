@@ -157,7 +157,9 @@ func (c *firestoreDesireCRUD[T, PT]) Replace(ctx context.Context, obj *T) (*T, e
 		return nil, fmt.Errorf("firestore replace %s/%s: %w", c.collection, docID, err)
 	}
 	updates = append(updates, kubeUpdates...)
+	start := time.Now()
 	wr, err := c.col().Doc(docID).Update(ctx, updates, firestore.LastUpdateTime(pt.GetUpdateTime()))
+	metrics.ObserveFirestore(metrics.DatabaseStatus, metrics.OperationReplace, start, err)
 	if err != nil {
 		if status.Code(err) == codes.FailedPrecondition {
 			return nil, NewPreconditionFailedError()

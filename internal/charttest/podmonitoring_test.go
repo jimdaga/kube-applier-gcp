@@ -146,17 +146,31 @@ func TestKeepFilterPinned(t *testing.T) {
 // PodMonitoring document and its single endpoint.
 func pmEndpoint(t *testing.T, args ...string) (map[string]any, map[string]any) {
 	t.Helper()
-	docs := decodeDocs(t, mustRender(t, args...))
-	pms := docsOfKind(docs, "PodMonitoring")
-	if len(pms) != 1 {
-		t.Fatalf("render has %d PodMonitoring documents, want 1", len(pms))
+	pm, _ := pmAndDeployment(t, decodeDocs(t, mustRender(t, args...)))
+	return pm, endpointOf(t, pm)
+}
+
+// pmAndDeployment returns the single PodMonitoring and the single Deployment
+// of one render, failing with a named message instead of panicking on an
+// index when either is missing or duplicated.
+func pmAndDeployment(t *testing.T, docs []map[string]any) (pm, dep map[string]any) {
+	t.Helper()
+	pms, deps := docsOfKind(docs, "PodMonitoring"), docsOfKind(docs, "Deployment")
+	if len(pms) != 1 || len(deps) != 1 {
+		t.Fatalf("render has %d PodMonitoring / %d Deployment documents, want 1/1", len(pms), len(deps))
 	}
-	spec := asMap(t, pms[0]["spec"], "PodMonitoring spec")
+	return pms[0], deps[0]
+}
+
+// endpointOf returns the single endpoint of a PodMonitoring document.
+func endpointOf(t *testing.T, pm map[string]any) map[string]any {
+	t.Helper()
+	spec := asMap(t, pm["spec"], "PodMonitoring spec")
 	endpoints := asSlice(t, spec["endpoints"], "PodMonitoring endpoints")
 	if len(endpoints) != 1 {
 		t.Fatalf("PodMonitoring has %d endpoints, want 1", len(endpoints))
 	}
-	return pms[0], asMap(t, endpoints[0], "endpoint")
+	return asMap(t, endpoints[0], "endpoint")
 }
 
 // onlyRule returns the single metricRelabeling rule of an endpoint.
@@ -188,27 +202,12 @@ func TestPodMonitoringRender(t *testing.T) {
 
 	t.Run("enabled_renders_one", func(t *testing.T) {
 		docs := decodeDocs(t, mustRender(t, "--set", "podMonitoring.enabled=true"))
-		pms := docsOfKind(docs, "PodMonitoring")
-		if len(pms) != 1 {
-			t.Fatalf("enabled render has %d PodMonitoring documents, want 1", len(pms))
-		}
-		pm := pms[0]
+		pm, dep := pmAndDeployment(t, docs)
 		if got := pm["apiVersion"]; got != "monitoring.googleapis.com/v1" {
 			t.Errorf("apiVersion = %v, want monitoring.googleapis.com/v1", got)
 		}
 
-		deployments := docsOfKind(docs, "Deployment")
-		if len(deployments) != 1 {
-			t.Fatalf("render has %d Deployments, want 1", len(deployments))
-		}
-		dep := deployments[0]
-
-		spec := asMap(t, pm["spec"], "PodMonitoring spec")
-		endpoints := asSlice(t, spec["endpoints"], "PodMonitoring endpoints")
-		if len(endpoints) != 1 {
-			t.Fatalf("PodMonitoring has %d endpoints, want 1", len(endpoints))
-		}
-		ep := asMap(t, endpoints[0], "endpoint")
+		ep := endpointOf(t, pm)
 		if ep["port"] != "metrics" {
 			t.Errorf("endpoint port = %v, want metrics", ep["port"])
 		}
@@ -216,6 +215,7 @@ func TestPodMonitoringRender(t *testing.T) {
 			t.Error("rendered Deployment declares no container port named metrics")
 		}
 
+		spec := asMap(t, pm["spec"], "PodMonitoring spec")
 		selector := asMap(t, asMap(t, spec["selector"], "selector")["matchLabels"], "matchLabels")
 		depSpec := asMap(t, dep["spec"], "Deployment spec")
 		tmpl := asMap(t, depSpec["template"], "pod template")
@@ -232,9 +232,8 @@ func TestPodMonitoringRender(t *testing.T) {
 
 	t.Run("endpoint_contract", func(t *testing.T) {
 		docs := decodeDocs(t, mustRender(t, "--set", "podMonitoring.enabled=true"))
-		pm := docsOfKind(docs, "PodMonitoring")[0]
-		dep := docsOfKind(docs, "Deployment")[0]
-		_, ep := pmEndpoint(t, "--set", "podMonitoring.enabled=true")
+		pm, dep := pmAndDeployment(t, docs)
+		ep := endpointOf(t, pm)
 		if ep["path"] != "/metrics" {
 			t.Errorf("endpoint path = %v, want /metrics", ep["path"])
 		}

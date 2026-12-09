@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -26,6 +30,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	clientgometrics "k8s.io/client-go/tools/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
+	"k8s.io/klog/v2"
 	utilsclock "k8s.io/utils/clock"
 
 	"github.com/openshift-online/kube-applier-gcp/internal/database/listertesting"
@@ -41,11 +46,17 @@ import (
 
 // --- Metrics Exposition Tests ---
 //
-// These tests gather from the real legacyregistry, the same registry that
-// serves :8081/metrics. They deliberately do not import any component-base
-// provider package: the production blank import in kube_applier.go is what
-// installs the workqueue, leader-election and rest-client providers, so
-// removing it must turn these tests red.
+// These tests scrape the handler Run serves on :8081/metrics (newMetricsMux,
+// backed by the real legacyregistry) and parse the text exposition, so they
+// see what Prometheus would see. They deliberately do not import any
+// component-base provider package: the production blank import in
+// kube_applier.go is what installs the workqueue, leader-election and
+// rest-client providers, so removing it must turn these tests red.
+//
+// The fixtures are split by what they prove. The project-family test needs only
+// the health endpoint. The upgrade tripwire and the workqueue-name test need
+// the queues, and the tripwire also needs the client-go fixtures, so an
+// upstream client-go change cannot fail the project contract.
 
 // familySpec pins one exported family: its name, its metric type as printed by
 // the client model ("COUNTER", "GAUGE" or "HISTOGRAM"), and its exact label names.
@@ -120,106 +131,166 @@ var allowedWorkqueueNames = []string{
 	"ReadDesireKubernetesController",
 }
 
-var (
-	exerciseOnce sync.Once
-	exerciseErr  error
-)
+// fixture runs one setup function at most once per test binary, because the
+// fixtures register on the process-global legacyregistry and registering
+// kube_applier_health twice would panic.
+type fixture struct {
+	once sync.Once
+	err  error
+	run  func() error
+}
 
-// exerciseMetricSources makes every pinned family appear without a cluster. It
-// runs once per test binary, because registering kube_applier_health twice on
-// legacyregistry would panic.
-func exerciseMetricSources(t *testing.T) {
+func (f *fixture) ensure(t *testing.T) {
 	t.Helper()
-	exerciseOnce.Do(func() { exerciseErr = setupMetricSources() })
-	if exerciseErr != nil {
-		t.Fatalf("exercise metric sources: %v", exerciseErr)
+	f.once.Do(func() { f.err = f.run() })
+	if f.err != nil {
+		t.Fatalf("metric source fixture: %v", f.err)
 	}
 }
+
+var (
+	// healthSources serves /healthz through the same mux Run serves, which is
+	// what registers and sets kube_applier_health.
+	healthSources = &fixture{run: setupHealthSource}
+	// queueSources creates the fixed-name workqueues.
+	queueSources = &fixture{run: setupQueues}
+	// upstreamSources drives the client-go and leader-election providers.
+	upstreamSources = &fixture{run: setupUpstreamSources}
+	// informerSources runs an informer with a bounded Identifier.
+	informerSources = &fixture{run: setupInformerSource}
+	// desireSources registers the desire collector.
+	desireSources = &fixture{run: setupDesireSource}
+)
 
 func newNeverRunInformer(example runtime.Object) cache.SharedIndexInformer {
 	// The informer is never Run, so the list and watch funcs are never called.
 	return cache.NewSharedIndexInformer(&cache.ListWatch{}, example, 0, cache.Indexers{})
 }
 
-func setupMetricSources() error {
+// healthyChecker is a healthChecker that always reports a held lease.
+type healthyChecker struct{}
+
+func (healthyChecker) Check(*http.Request) error { return nil }
+
+func setupHealthSource() error {
+	mux := (&Options{}).newHealthzMux(klog.Background(), healthyChecker{})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		return fmt.Errorf("/healthz status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	return nil
+}
+
+// retireQueues shuts down the queue behind each run function by running it
+// with an already-cancelled context. Every controller's Run owns the shutdown
+// of its queue, and returns promptly when its context is done. Their series
+// stay registered and gatherable afterwards.
+func retireQueues(runs []func(context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, run := range runs {
+		run(ctx)
+	}
+}
+
+func setupQueues() (err error) {
+	// Retire whatever was built, on success and on a failed setup step alike,
+	// so no queue goroutine outlives the fixture.
+	var runs []func(context.Context)
+	defer func() { retireQueues(runs) }()
+
 	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 
 	// 1. The three controllers, which create the fixed-name queues.
 	applySpecs := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
 	applyStatus := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
-	if _, err := apply_desire.NewApplyDesireController(
+	applyCtl, err := apply_desire.NewApplyDesireController(
 		newNeverRunInformer(&kubeapplier.ApplyDesire{}), dyn, applySpecs, applyStatus, apply_desire.Config{},
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("apply controller: %w", err)
 	}
+	runs = append(runs, func(ctx context.Context) { applyCtl.Run(ctx, 0) })
+
 	deleteSpecs := listertesting.NewFakeCRUD[kubeapplier.DeleteDesire, *kubeapplier.DeleteDesire]()
 	deleteStatus := listertesting.NewFakeCRUD[kubeapplier.DeleteDesire, *kubeapplier.DeleteDesire]()
-	if _, err := delete_desire.NewDeleteDesireController(
+	deleteCtl, err := delete_desire.NewDeleteDesireController(
 		newNeverRunInformer(&kubeapplier.DeleteDesire{}), dyn, deleteSpecs, deleteStatus, delete_desire.Config{},
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("delete controller: %w", err)
 	}
+	runs = append(runs, func(ctx context.Context) { deleteCtl.Run(ctx, 0) })
+
 	readSpecs := listertesting.NewFakeCRUD[kubeapplier.ReadDesire, *kubeapplier.ReadDesire]()
 	readStatus := listertesting.NewFakeCRUD[kubeapplier.ReadDesire, *kubeapplier.ReadDesire]()
-	if _, err := read_desire_manager.NewReadDesireInformerManagingController(
+	readMgr, err := read_desire_manager.NewReadDesireInformerManagingController(
 		newNeverRunInformer(&kubeapplier.ReadDesire{}), dyn, readSpecs, readStatus, read_desire_manager.Config{},
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("read manager: %w", err)
 	}
+	runs = append(runs, func(ctx context.Context) { readMgr.Run(ctx, 1) })
 
 	// 2. Three ReadDesire children. They must all report under one queue name.
 	target := kubeapplier.ResourceReference{Version: "v1", Resource: "configmaps", Namespace: "default", Name: "cm"}
 	for i := 0; i < 3; i++ {
 		key := keys.ReadDesireKey{ClusterID: "c", NodePoolName: "n", Name: fmt.Sprintf("d%d", i)}
-		if _, err := read_desire_kubernetes.NewReadDesireKubernetesController(
+		child, err := read_desire_kubernetes.NewReadDesireKubernetesController(
 			key, kubeapplier.ReadDesireSpec{TargetItem: target}, time.Unix(0, 1), dyn, readStatus,
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("read child %s: %w", key.Name, err)
 		}
+		runs = append(runs, child.Run)
 	}
+	return nil
+}
 
-	// 3. A leader elector that runs once against a lock already held by itself,
+// setupUpstreamSources exercises the third-party providers whose families the
+// upgrade tripwire pins. It also needs the queues, because workqueue families
+// are part of the tripwire table.
+func setupUpstreamSources() error {
+	// 1. A leader elector that runs once against a lock already held by itself,
 	// which takes the slow path and emits both leader_election_* families.
 	if err := runLeaderElectorOnce(); err != nil {
 		return err
 	}
 
-	// 4. One REST List retried once after a 429 with Retry-After 0.
+	// 2. One REST List retried once after a 429 with Retry-After 0.
 	if err := listWithOneRetry(); err != nil {
 		return err
 	}
 
-	// 5. Three rest_client families have triggers a unit test cannot run
+	// 3. Three rest_client families have triggers a unit test cannot run
 	// deterministically: the CA-file reload check runs at most once per five
 	// minutes on an unexported real clock, transport cache GC calls fire from a
 	// runtime cleanup after a garbage collection Go does not guarantee, and exec
 	// plugin calls need an exec credential plugin. These hooks are the adapters
 	// client-go itself calls; they are noops unless the production clientgo blank
 	// import installed the component-base providers, so removing that import
-	// still turns the test red. This runs after step 4, which triggers
+	// still turns the test red. This runs after step 2, which triggers
 	// component-base's lazy rest_client registration.
 	clientgometrics.TransportCAReloads.Increment("success", "unchanged")
 	clientgometrics.TransportCacheGCCalls.Increment("deleted")
 	clientgometrics.ExecPluginCalls.Increment(0, "no_error")
+	return nil
+}
 
-	// 6. The health gauge, built through the same seam Run uses.
-	newHealthGauge(legacyregistry.Registerer()).Set(1)
+// setupInformerSource runs one informer built with a bounded Identifier, so the
+// informer_* families appear. Its series are gathered by later tests, so the
+// informer must outlive this function: the context is never cancelled, because
+// the fixture runs once per test binary and the informer dies with the process.
+func setupInformerSource() error {
+	return runIdentifiedInformer(context.Background())
+}
 
-	// Steps 7 and 8 start informers that must outlive this function, because
-	// the series they publish are gathered by later tests. The context is
-	// deliberately never cancelled: setupMetricSources runs once per test
-	// binary and the informers die with the process.
-	ctx := context.Background()
-
-	// 7. One informer with a bounded Identifier, so informer_queued_items and
-	// informer_processing_latency_seconds appear.
-	if err := runIdentifiedInformer(ctx); err != nil {
-		return err
-	}
-
-	// 8. The desire collector over ready fake informers and a seeded status
-	// cache, registered on the registry that serves /metrics.
-	return registerDesireCollector(ctx)
+// setupDesireSource registers the desire collector over ready fake informers
+// and a seeded status cache on the registry that serves /metrics. The context
+// is never cancelled for the same reason as setupInformerSource.
+func setupDesireSource() error {
+	return registerDesireCollector(context.Background())
 }
 
 // runIdentifiedInformer runs an informer over an empty list with the apply
@@ -359,7 +430,10 @@ func listWithOneRetry() error {
 		return fmt.Errorf("dynamic client: %w", err)
 	}
 	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
-	if _, err := client.Resource(gvr).Namespace("default").List(context.Background(), metav1.ListOptions{}); err != nil {
+	// A stalled loopback connection after the 429 must fail setup, not hang it.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := client.Resource(gvr).Namespace("default").List(ctx, metav1.ListOptions{}); err != nil {
 		return fmt.Errorf("list configmaps: %w", err)
 	}
 	if got := requests.Load(); got != 2 {
@@ -368,40 +442,66 @@ func listWithOneRetry() error {
 	return nil
 }
 
+// scrapeMetrics GETs /metrics from the mux Run serves and parses the text
+// exposition, keyed by family name.
+func scrapeMetrics(t *testing.T) map[string]*dto.MetricFamily {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	(&Options{}).newMetricsMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	res := rec.Result()
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want %d", res.StatusCode, http.StatusOK)
+	}
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	parser := expfmt.NewTextParser(model.UTF8Validation)
+	mfs, err := parser.TextToMetricFamilies(strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatalf("parse /metrics: %v", err)
+	}
+	return mfs
+}
+
 func TestMetricsExposition_ProjectFamilies(t *testing.T) {
-	assertFamilies(t, projectFamilies, "")
+	healthSources.ensure(t)
+	desireSources.ensure(t)
+	mfs := scrapeMetrics(t)
+	assertFamilies(t, mfs, projectFamilies, "")
+
+	// /healthz drove the gauge, so the scrape must carry its value, not just its name.
+	health := mfs["kube_applier_health"]
+	if health == nil || len(health.GetMetric()) != 1 {
+		t.Fatalf("kube_applier_health = %v, want exactly one series", health)
+	}
+	if got := health.GetMetric()[0].GetGauge().GetValue(); got != 1 {
+		t.Errorf("kube_applier_health = %v after a healthy /healthz, want 1", got)
+	}
 }
 
 // TestMetricsExposition_UpgradeTripwire fails when a component-base or
 // client-go bump changes the shape of a third-party family served on /metrics.
 // See upgradeTripwireFamilies before "fixing" a failure here.
 func TestMetricsExposition_UpgradeTripwire(t *testing.T) {
-	assertFamilies(t, upgradeTripwireFamilies,
+	queueSources.ensure(t)
+	upstreamSources.ensure(t)
+	informerSources.ensure(t)
+	assertFamilies(t, scrapeMetrics(t), upgradeTripwireFamilies,
 		" (upgrade tripwire: if k8s.io/component-base or client-go was just bumped, review the upstream metric change and update upgradeTripwireFamilies)")
 }
 
-// assertFamilies checks each spec against the real legacyregistry gather.
-// hint is appended to every failure message.
-func assertFamilies(t *testing.T, specs []familySpec, hint string) {
+// assertFamilies checks each spec against the scraped families. hint is
+// appended to every failure message.
+func assertFamilies(t *testing.T, got map[string]*dto.MetricFamily, specs []familySpec, hint string) {
 	t.Helper()
-	exerciseMetricSources(t)
-
-	mfs, err := legacyregistry.DefaultGatherer.Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
-	got := make(map[string]int, len(mfs))
-	for i, mf := range mfs {
-		got[mf.GetName()] = i
-	}
-
 	for _, want := range specs {
-		idx, ok := got[want.name]
+		mf, ok := got[want.name]
 		if !ok {
 			t.Errorf("family %q is missing from /metrics%s", want.name, hint)
 			continue
 		}
-		mf := mfs[idx]
 		if typ := mf.GetType().String(); typ != want.typ {
 			t.Errorf("family %q has type %s, want %s%s", want.name, typ, want.typ, hint)
 		}
@@ -422,12 +522,8 @@ func assertFamilies(t *testing.T, specs []familySpec, hint string) {
 }
 
 func TestMetricsExposition_WorkqueueNamesFixed(t *testing.T) {
-	exerciseMetricSources(t)
-
-	mfs, err := legacyregistry.DefaultGatherer.Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
+	queueSources.ensure(t)
+	mfs := scrapeMetrics(t)
 
 	seenInAdds := map[string]bool{}
 	for _, mf := range mfs {
@@ -457,14 +553,10 @@ func TestMetricsExposition_WorkqueueNamesFixed(t *testing.T) {
 }
 
 // TestMetricsExposition_DesireSeriesBounded asserts the desire families on the
-// served registry carry exactly the enumerated label sets.
+// served /metrics handler carry exactly the enumerated label sets.
 func TestMetricsExposition_DesireSeriesBounded(t *testing.T) {
-	exerciseMetricSources(t)
-
-	mfs, err := legacyregistry.DefaultGatherer.Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
+	desireSources.ensure(t)
+	mfs := scrapeMetrics(t)
 
 	wantPairs := []string{
 		"desire_type=apply,state=degraded", "desire_type=apply,state=failing", "desire_type=apply,state=successful",
@@ -513,12 +605,9 @@ func labelMap[P interface {
 // present and empty (D-05). It never asserts an informer_store_resource_version
 // value, which is an opaque resource version.
 func TestMetricsExposition_InformerIdentitiesBounded(t *testing.T) {
-	exerciseMetricSources(t)
-
-	mfs, err := legacyregistry.DefaultGatherer.Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
+	queueSources.ensure(t)
+	informerSources.ensure(t)
+	mfs := scrapeMetrics(t)
 
 	allowedResources := []string{
 		string(metrics.InformerApplyDesires),

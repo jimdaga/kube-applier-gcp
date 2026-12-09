@@ -272,7 +272,8 @@ func TestSyncOnce_Metrics_Panic(t *testing.T) {
 	before := metricstest.SyncSnapshot(t)
 	func() {
 		defer func() { recovered = recover() }()
-		_ = c.SyncOnce(context.Background(), keys.ApplyDesireKey{ClusterID: "c1", Name: "cluster1--cm1"})
+		err := c.SyncOnce(context.Background(), keys.ApplyDesireKey{ClusterID: "c1", Name: "cluster1--cm1"})
+		t.Errorf("SyncOnce returned %v, want a panic", err)
 	}()
 	after := metricstest.SyncSnapshot(t)
 
@@ -283,12 +284,19 @@ func TestSyncOnce_Metrics_Panic(t *testing.T) {
 }
 
 func TestSyncOnce_Metrics_RetriedFailureCountsEachPass(t *testing.T) {
-	c := &ApplyDesireController{specFetcher: &errFetcher{err: errors.New("specs db unavailable")}}
+	fetchErr := errors.New("specs db unavailable")
+	c := &ApplyDesireController{specFetcher: &errFetcher{err: fetchErr}}
 	key := keys.ApplyDesireKey{ClusterID: "c1", Name: "cluster1--cm1"}
 
 	before := metricstest.SyncSnapshot(t)
-	_ = c.SyncOnce(context.Background(), key)
-	_ = c.SyncOnce(context.Background(), key)
+	// Each failed pass must hand the error back to the workqueue, which is what
+	// keeps the key retry-eligible; the second pass proves the first did not
+	// mark it as handled.
+	for pass := 1; pass <= 2; pass++ {
+		if err := c.SyncOnce(context.Background(), key); !errors.Is(err, fetchErr) {
+			t.Fatalf("pass %d: SyncOnce error = %v, want the injected fetch error", pass, err)
+		}
+	}
 	after := metricstest.SyncSnapshot(t)
 
 	want := metricstest.SyncKey("apply", "error", "SpecFetchFailed")

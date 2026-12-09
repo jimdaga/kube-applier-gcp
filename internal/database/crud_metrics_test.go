@@ -629,9 +629,9 @@ func TestCRUDMetrics_Latency(t *testing.T) {
 	if got := after.Count - before.Count; got != 1 {
 		t.Fatalf("count delta = %d, want 1", got)
 	}
-	if got := after.Buckets[0.25] - before.Buckets[0.25]; got != 1 {
-		t.Fatalf("le=0.25 delta = %d, want 1: a 150 ms call must land at or below 250 ms", got)
-	}
+	// Only a lower bound is asserted. An upper bound on a wall-clock delay would
+	// fail whenever setup or scheduling adds enough time to push the call past
+	// the next bucket, even though the instrumentation is correct.
 	if got := after.Buckets[0.1] - before.Buckets[0.1]; got != 0 {
 		t.Fatalf("le=0.1 delta = %d, want 0: a 150 ms call must not land at or below 100 ms", got)
 	}

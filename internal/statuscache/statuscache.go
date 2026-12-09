@@ -3,12 +3,17 @@
 // join status with the spec informer caches without reading Firestore.
 //
 // It is a decorator over database.ResourceCRUD: it never reads on its own, it
-// returns every inner result and error unchanged, and it keeps only an observed
-// time and a classified state per document, never the document body.
+// keeps only an observed time and a classified state per document, never the
+// document body, and it returns every inner result and error unchanged. The one
+// addition is that Create, Replace and Delete of the same document are run one
+// at a time, so the order the cache sees them in is the order the backend
+// committed them in; a caller whose context ends while it waits for its turn
+// gets that context error without the inner call having been made.
 package statuscache
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +62,25 @@ type CRUD[T any, PT statusDesire[T]] struct {
 	seq        uint64
 	active     map[uint64]int
 	tombstones map[string]uint64
+
+	// Create, Replace and Delete cannot tell the order in which concurrent
+	// mutations of one document committed in the backend: a response can arrive
+	// after a later mutation's. The decorator therefore runs them one at a time
+	// per document, holding the document's lock across the inner call and the
+	// cache update, so the cache is updated in commit order for every writer in
+	// this process. Locks are reference counted and freed when unused, so the
+	// map is bounded by the mutations in flight. Both fields are guarded by
+	// locksMu.
+	locksMu sync.Mutex
+	locks   map[string]*documentLock
+}
+
+// documentLock serialises the mutations of one document. ch is a one-slot
+// semaphore rather than a sync.Mutex so a waiter can give up when its context
+// ends. refs counts the holders and waiters and is guarded by CRUD.locksMu.
+type documentLock struct {
+	ch   chan struct{}
+	refs int
 }
 
 var _ database.ResourceCRUD[kubeapplier.ApplyDesire] = (*CRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire])(nil)
@@ -80,7 +104,53 @@ func NewCRUD[T any, PT statusDesire[T]](
 		entries:    map[string]entry{},
 		active:     map[uint64]int{},
 		tombstones: map[string]uint64{},
+		locks:      map[string]*documentLock{},
 	}
+}
+
+// lockDocument waits for its turn to mutate documentID and returns the function
+// that gives the turn up. It returns ctx's error, with no lock held, if ctx
+// ends first. An empty documentID is not serialised: the inner CRUD rejects it.
+func (c *CRUD[T, PT]) lockDocument(ctx context.Context, documentID string) (func(), error) {
+	if documentID == "" {
+		return func() {}, nil
+	}
+	c.locksMu.Lock()
+	l, ok := c.locks[documentID]
+	if !ok {
+		l = &documentLock{ch: make(chan struct{}, 1)}
+		c.locks[documentID] = l
+	}
+	l.refs++
+	c.locksMu.Unlock()
+
+	select {
+	case l.ch <- struct{}{}:
+		return func() {
+			<-l.ch
+			c.releaseDocument(documentID, l)
+		}, nil
+	case <-ctx.Done():
+		c.releaseDocument(documentID, l)
+		return nil, fmt.Errorf("wait to mutate status document: %w", context.Cause(ctx))
+	}
+}
+
+// releaseDocument drops one reference to l and frees it when it is unused.
+func (c *CRUD[T, PT]) releaseDocument(documentID string, l *documentLock) {
+	c.locksMu.Lock()
+	defer c.locksMu.Unlock()
+	if l.refs--; l.refs == 0 {
+		delete(c.locks, documentID)
+	}
+}
+
+// documentIDOf returns the document ID of obj, or "" when obj is nil.
+func documentIDOf[T any, PT statusDesire[T]](obj *T) string {
+	if obj == nil {
+		return ""
+	}
+	return PT(obj).GetDocumentID()
 }
 
 // beginRead registers an in-flight read and returns the sequence number it
@@ -227,6 +297,11 @@ func (c *CRUD[T, PT]) List(ctx context.Context) ([]*T, error) {
 
 // Create implements database.ResourceCRUD.
 func (c *CRUD[T, PT]) Create(ctx context.Context, obj *T) (*T, error) {
+	unlock, err := c.lockDocument(ctx, documentIDOf[T, PT](obj))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	created, err := c.inner.Create(ctx, obj)
 	if err == nil {
 		c.upsert(created)
@@ -238,6 +313,11 @@ func (c *CRUD[T, PT]) Create(ctx context.Context, obj *T) (*T, error) {
 // gone, so its entry is dropped unless a newer one was written meanwhile. Any
 // other failure, including a precondition failure, leaves the cache unchanged.
 func (c *CRUD[T, PT]) Replace(ctx context.Context, obj *T) (*T, error) {
+	unlock, err := c.lockDocument(ctx, documentIDOf[T, PT](obj))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	start := c.beginRead()
 	defer c.endRead(start)
 	replaced, err := c.inner.Replace(ctx, obj)
@@ -252,7 +332,12 @@ func (c *CRUD[T, PT]) Replace(ctx context.Context, obj *T) (*T, error) {
 
 // Delete implements database.ResourceCRUD.
 func (c *CRUD[T, PT]) Delete(ctx context.Context, documentID string) error {
-	err := c.inner.Delete(ctx, documentID)
+	unlock, err := c.lockDocument(ctx, documentID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	err = c.inner.Delete(ctx, documentID)
 	if err == nil || database.IsNotFoundError(err) {
 		c.remove(documentID)
 	}

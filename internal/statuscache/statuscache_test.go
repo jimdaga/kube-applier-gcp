@@ -51,6 +51,10 @@ type faultyCRUD[T any] struct {
 	// with a slow in-flight read.
 	afterGet  func()
 	afterList func()
+	// afterCreate and afterDelete do the same for Create and Delete: the backend
+	// has committed the write, and the response has not been delivered yet.
+	afterCreate func()
+	afterDelete func()
 }
 
 var _ database.ResourceCRUD[kubeapplier.ApplyDesire] = (*faultyCRUD[kubeapplier.ApplyDesire])(nil)
@@ -77,8 +81,12 @@ func (f *faultyCRUD[T]) List(context.Context) ([]*T, error) {
 
 func (f *faultyCRUD[T]) Create(context.Context, *T) (*T, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.createObj, f.createErr
+	obj, err, hook := f.createObj, f.createErr, f.afterCreate
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return obj, err
 }
 
 func (f *faultyCRUD[T]) Replace(context.Context, *T) (*T, error) {
@@ -89,8 +97,12 @@ func (f *faultyCRUD[T]) Replace(context.Context, *T) (*T, error) {
 
 func (f *faultyCRUD[T]) Delete(context.Context, string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.deleteErr
+	err, hook := f.deleteErr, f.afterDelete
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
 }
 
 func succeeded() metav1.Condition {
@@ -494,6 +506,174 @@ func TestStatusCache_RemovalOrderingStateIsBounded(t *testing.T) {
 		t.Fatalf("second List: %v", err)
 	}
 	wantSummary(t, c, "x", metrics.StatusSummary{ObservedDesireUpdateTime: t1, State: metrics.DesireStateSuccessful})
+}
+
+// --- Same-Document Serialisation Tests ---
+
+// waitOrTimeout fails the test if ch is not closed in time, so a regression
+// cannot hang the suite.
+func waitOrTimeout(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// blocked reports whether ch is still not closed after a short grace period.
+// It is the "this operation is waiting for its turn" check: the contrary result
+// comes back at once, so a correct implementation pays the grace period only.
+func blocked(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return false
+	case <-time.After(100 * time.Millisecond):
+		return true
+	}
+}
+
+// A Create that committed before a Delete but whose response arrives after it
+// must not bring the deleted status back: the Delete waits for the Create's
+// turn to finish, so the cache sees the Create first and then the removal.
+func TestStatusCache_DelayedCreateResponseDoesNotResurrect(t *testing.T) {
+	ctx := context.Background()
+	committed := make(chan struct{})
+	release := make(chan struct{})
+	deleteInner := make(chan struct{})
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	inner.afterCreate = func() {
+		close(committed)
+		<-release
+	}
+	inner.afterDelete = func() { close(deleteInner) }
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if _, err := c.Create(ctx, applyStatus("a", time.Time{}, t1, succeeded())); err != nil {
+			t.Errorf("Create: %v", err)
+		}
+	}()
+	waitOrTimeout(t, committed, "the Create to commit")
+	go func() {
+		defer wg.Done()
+		if err := c.Delete(ctx, "a"); err != nil {
+			t.Errorf("Delete: %v", err)
+		}
+	}()
+	// The Delete is behind the Create and must not reach the backend yet.
+	if !blocked(deleteInner) {
+		t.Error("Delete reached the backend while a Create of the same document was in flight")
+	}
+	close(release)
+	wg.Wait()
+	wantAbsent(t, c, "a")
+}
+
+// A Delete that committed before a re-Create but whose response arrives after
+// it must not discard the re-created document's summary: the Create waits for
+// the Delete's turn to finish.
+func TestStatusCache_DelayedDeleteResponseKeepsRecreatedSummary(t *testing.T) {
+	ctx := context.Background()
+	committed := make(chan struct{})
+	release := make(chan struct{})
+	createInner := make(chan struct{})
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t2, t2, succeeded())}
+	c := newApplyCache(inner)
+	inner.afterDelete = func() {
+		close(committed)
+		<-release
+	}
+	inner.afterCreate = func() { close(createInner) }
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := c.Delete(ctx, "a"); err != nil {
+			t.Errorf("Delete: %v", err)
+		}
+	}()
+	waitOrTimeout(t, committed, "the Delete to commit")
+	go func() {
+		defer wg.Done()
+		if _, err := c.Create(ctx, applyStatus("a", time.Time{}, t2, succeeded())); err != nil {
+			t.Errorf("Create: %v", err)
+		}
+	}()
+	if !blocked(createInner) {
+		t.Error("Create reached the backend while a Delete of the same document was in flight")
+	}
+	close(release)
+	wg.Wait()
+	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateSuccessful})
+}
+
+// A caller that gives up while waiting for its turn gets its context's error,
+// never reaches the backend, and does not wedge the document or leak its lock.
+func TestStatusCache_LockWaitHonoursContextAndIsFreed(t *testing.T) {
+	committed := make(chan struct{})
+	release := make(chan struct{})
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	inner.afterCreate = func() {
+		close(committed)
+		<-release
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := c.Create(context.Background(), applyStatus("a", time.Time{}, t1, succeeded())); err != nil {
+			t.Errorf("Create: %v", err)
+		}
+	}()
+	waitOrTimeout(t, committed, "the Create to commit")
+
+	reached := false
+	inner.mu.Lock()
+	inner.afterDelete = func() { reached = true }
+	inner.mu.Unlock()
+	waiter, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := c.Delete(waiter, "a"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Delete error = %v, want the context's deadline error", err)
+	}
+	if reached {
+		t.Error("an abandoned Delete reached the backend")
+	}
+
+	close(release)
+	waitOrTimeout(t, done, "the Create to return")
+	if err := c.Delete(context.Background(), "a"); err != nil {
+		t.Fatalf("Delete after the wait was abandoned: %v", err)
+	}
+	wantAbsent(t, c, "a")
+	c.locksMu.Lock()
+	defer c.locksMu.Unlock()
+	if len(c.locks) != 0 {
+		t.Errorf("idle cache holds %d document locks, want none", len(c.locks))
+	}
+}
+
+// Mutations with no document ID are not serialised and the inner CRUD reports
+// the problem itself, with no lock left behind.
+func TestStatusCache_EmptyDocumentIDNotSerialised(t *testing.T) {
+	ctx := context.Background()
+	inner := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
+	c := newApplyCache(inner)
+	if _, err := c.Create(ctx, applyStatus("", time.Time{}, base, succeeded())); err == nil {
+		t.Error("Create with no document ID succeeded")
+	}
+	if err := c.Delete(ctx, ""); !database.IsNotFoundError(err) {
+		t.Errorf("Delete with no document ID error = %v, want the inner NotFound", err)
+	}
+	if len(c.locks) != 0 {
+		t.Errorf("locks = %d, want none", len(c.locks))
+	}
 }
 
 func TestStatusCache_PassThrough(t *testing.T) {

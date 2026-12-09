@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -42,23 +43,37 @@ func helmBin(t *testing.T) string {
 }
 
 // renderChart runs helm template over the whole chart with the required
-// values plus the caller's raw helm flags, and returns the combined output
-// and the command error. The whole chart is rendered because --show-only
-// fails when a gated template renders nothing.
-func renderChart(t *testing.T, args ...string) (string, error) {
+// values plus the caller's raw helm flags, and returns stdout, stderr and the
+// command error separately: helm writes warnings (for example a
+// group-readable kubeconfig) to stderr, and mixing them into the rendered
+// YAML makes the decode depend on the developer's machine. helm is isolated
+// from the user's kubeconfig and helm directories for the same reason. The
+// whole chart is rendered because --show-only fails when a gated template
+// renders nothing.
+func renderChart(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	all := append([]string{"template", "ka", chartPath}, requiredSets...)
 	all = append(all, args...)
-	out, err := exec.CommandContext(t.Context(), helmBin(t), all...).CombinedOutput()
-	return string(out), err
+	cmd := exec.CommandContext(t.Context(), helmBin(t), all...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+	cmd.Env = append(os.Environ(),
+		"KUBECONFIG="+filepath.Join(t.TempDir(), "none"),
+		"HELM_CONFIG_HOME="+t.TempDir(),
+		"HELM_CACHE_HOME="+t.TempDir(),
+		"HELM_DATA_HOME="+t.TempDir(),
+	)
+	err = cmd.Run()
+	return outBuf.String(), errBuf.String(), err
 }
 
-// mustRender is renderChart that fails the test on a render error.
+// mustRender is renderChart that fails the test on a render error and returns
+// only the rendered YAML.
 func mustRender(t *testing.T, args ...string) string {
 	t.Helper()
-	out, err := renderChart(t, args...)
+	out, errOut, err := renderChart(t, args...)
 	if err != nil {
-		t.Fatalf("helm template: %v\n%s", err, out)
+		t.Fatalf("helm template: %v\n%s", err, errOut)
 	}
 	return out
 }

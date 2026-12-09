@@ -288,10 +288,10 @@ func TestPodMonitoringRender(t *testing.T) {
 	})
 
 	t.Run("disabled_ignores_bad_values", func(t *testing.T) {
-		out, err := renderChart(t, "--set", "podMonitoring.enabled=false",
+		out, errOut, err := renderChart(t, "--set", "podMonitoring.enabled=false",
 			"--set-json", `podMonitoring.keepPrefixes=[]`, "--set", "podMonitoring.interval=")
 		if err != nil {
-			t.Fatalf("disabled render with bad values failed: %v\n%s", err, out)
+			t.Fatalf("disabled render with bad values failed: %v\n%s", err, errOut)
 		}
 		if got := docsOfKind(decodeDocs(t, out), "PodMonitoring"); len(got) != 0 {
 			t.Fatalf("disabled render has %d PodMonitoring documents, want 0", len(got))
@@ -352,12 +352,12 @@ func TestPodMonitoringRejectsBadValues(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"--set", "podMonitoring.enabled=true"}, tc.args...)
-			out, err := renderChart(t, args...)
+			out, errOut, err := renderChart(t, args...)
 			if err == nil {
 				t.Fatalf("render succeeded, want failure containing %q:\n%s", tc.want, out)
 			}
-			if !strings.Contains(out, tc.want) {
-				t.Errorf("render output does not contain %q:\n%s", tc.want, out)
+			if !strings.Contains(errOut, tc.want) {
+				t.Errorf("render stderr does not contain %q:\n%s", tc.want, errOut)
 			}
 		})
 	}

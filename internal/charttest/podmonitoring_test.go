@@ -140,6 +140,51 @@ func TestKeepFilterPinned(t *testing.T) {
 	}
 }
 
+// TestTemplateCouplingPinned pins, without helm, the literals that couple
+// podmonitoring.yaml to deployment.yaml (pod label and port name) and the
+// presence of every render-time guard. The label and port name are duplicated
+// across the two templates, and the helm-gated render tests that check them
+// are skipped wherever helm is not installed (nothing in .tekton/ runs
+// make chart-test), so without this a rename would leave CI green while GMP
+// scrapes nothing. Presence of a guard is all this can check; the guards'
+// behaviour is covered by TestPodMonitoringRejectsBadValues.
+func TestTemplateCouplingPinned(t *testing.T) {
+	read := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(chartPath, "templates", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(b)
+	}
+	dep, pm := read("deployment.yaml"), read("podmonitoring.yaml")
+
+	mustMatch := func(what, text, pattern string) {
+		t.Helper()
+		if !regexp.MustCompile(pattern).MatchString(text) {
+			t.Errorf("%s: no match for %s", what, pattern)
+		}
+	}
+	// The Deployment pod template labels the pod and declares the named port.
+	mustMatch("deployment.yaml pod labels", dep, `(?m)^  template:\n    metadata:\n      labels:\n        app: kube-applier-gcp\n`)
+	mustMatch("deployment.yaml metrics port", dep, `(?m)^\s+- name: metrics\n\s+containerPort: \d+\n`)
+	// The PodMonitoring selects that label and scrapes that port.
+	mustMatch("podmonitoring.yaml selector", pm, `(?m)^    matchLabels:\n      app: kube-applier-gcp\n`)
+	mustMatch("podmonitoring.yaml port", pm, `(?m)^    - port: metrics\n`)
+
+	for _, guard := range []string{
+		`kindIs "bool" .Values.podMonitoring.enabled`,
+		`kindIs "slice" .Values.podMonitoring.keepPrefixes`,
+		`podMonitoring.keepPrefixes must not be empty`,
+		`regexMatch "^[a-zA-Z_:][a-zA-Z0-9_:]*$"`,
+		`required "podMonitoring.interval is required`,
+	} {
+		if !strings.Contains(pm, guard) {
+			t.Errorf("podmonitoring.yaml lost the guard %s", guard)
+		}
+	}
+}
+
 // --- PodMonitoring Render Tests ---
 
 // pmEndpoint renders the chart with extra flags and returns the single

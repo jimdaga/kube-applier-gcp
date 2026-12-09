@@ -134,7 +134,7 @@ func NewReadDesireKubernetesController(
 // Run starts the per-instance informer and worker. It blocks until ctx is cancelled.
 func (c *ReadDesireKubernetesController) Run(ctx context.Context) {
 	defer utilruntime.HandleCrash()
-	defer c.queue.ShutDown()
+	defer c.retireQueue()
 
 	logger := klog.FromContext(ctx).WithValues("readDesire", c.key.Name, "cluster", c.key.ClusterID)
 	ctx = klog.NewContext(ctx, logger)
@@ -175,6 +175,30 @@ func (c *ReadDesireKubernetesController) Run(ctx context.Context) {
 	<-ctx.Done()
 	c.queue.ShutDown()
 	<-workerDone
+}
+
+// retireQueue shuts the queue down and then discards whatever is still queued.
+//
+// Every ReadDesire child reports into one shared workqueue_depth series (see
+// QueueName). client-go decrements that gauge only in Get, so a key that stays
+// queued when a child stops, for example one re-added by an informer event
+// while the worker was finishing a cancelled pass, would add to the shared
+// series forever and drift it upward as children are retired. Once ShutDown
+// has returned, Add ignores new keys, so draining with Get settles this
+// queue's contribution without touching the series other children use.
+//
+// Callers must have stopped the worker first, so that nothing else is calling
+// Get. Run does so on every path: it either never started the worker or waits
+// for it before returning.
+func (c *ReadDesireKubernetesController) retireQueue() {
+	c.queue.ShutDown()
+	for {
+		key, shutdown := c.queue.Get()
+		if shutdown {
+			return
+		}
+		c.queue.Done(key)
+	}
 }
 
 func (c *ReadDesireKubernetesController) runWorker(ctx context.Context) {

@@ -1,6 +1,7 @@
 package read_desire_kubernetes
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/util/workqueue"
 	// This test binary does not import pkg/app, so install the workqueue metrics
 	// provider here. Without it a named queue emits no workqueue_* series.
 	"k8s.io/component-base/metrics/legacyregistry"
@@ -158,4 +160,90 @@ func TestQueueName_Cardinality_FixedAcrossChildren(t *testing.T) {
 		}
 	}
 	assertOnlyFixedName(t, after, "after shutting down every child")
+}
+
+// fixedQueueDepth returns the current value of the shared workqueue_depth
+// series for the fixed queue name.
+func fixedQueueDepth(t *testing.T) float64 {
+	t.Helper()
+	families, err := legacyregistry.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather legacyregistry: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() != "workqueue_depth" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "name" && lp.GetValue() == fixedQueueName {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	t.Fatalf("workqueue_depth has no series named %q; is the workqueue metrics provider installed?", fixedQueueName)
+	return 0
+}
+
+// TestRun_RetiredChildLeavesNoDepthBehind pins that a child stopped with a key
+// still queued does not leave that key counted in the shared workqueue_depth
+// series. The key is re-added while a pass is in flight, as an informer event
+// would, and the pass then fails because the context was cancelled, so the
+// worker exits without taking the key again.
+func TestRun_RetiredChildLeavesNoDepthBehind(t *testing.T) {
+	desire := newReadDesire(t, configMapTarget("cm1"))
+	key := testKey()
+	writer := blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+	c := &ReadDesireKubernetesController{
+		key:            key,
+		spec:           desire.Spec,
+		target:         desire.Spec.TargetItem,
+		specUpdateTime: desire.GetUpdateTime(),
+		namespaced:     true,
+		informer:       syncedInformer(),
+		fetcher:        &readDesireStatusFetcher{crud: crudWithDesire(t, desire)},
+		writer:         writer,
+		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[keys.ReadDesireKey](),
+			workqueue.TypedRateLimitingQueueConfig[keys.ReadDesireKey]{Name: QueueName},
+		),
+	}
+	before := fixedQueueDepth(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		c.Run(ctx)
+	}()
+
+	select {
+	case <-writer.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not start a pass")
+	}
+	// The key is being processed, so this Add marks it dirty and counts it.
+	c.queue.Add(key)
+	cancel()
+	// Wait for shutdown to begin so the release below is the only thing
+	// the worker is waiting for.
+	for deadline := time.Now().Add(5 * time.Second); !c.queue.ShuttingDown(); {
+		if time.Now().After(deadline) {
+			close(writer.release)
+			t.Fatal("queue did not begin shutdown")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(writer.release)
+
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if got := fixedQueueDepth(t); got != before {
+		t.Errorf("workqueue_depth{name=%q} = %v after the child stopped, want %v: a retired child left its queued key counted", fixedQueueName, got, before)
+	}
 }

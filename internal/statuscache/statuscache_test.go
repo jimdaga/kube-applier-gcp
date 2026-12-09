@@ -521,16 +521,51 @@ func waitOrTimeout(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
-// blocked reports whether ch is still not closed after a short grace period.
-// It is the "this operation is waiting for its turn" check: the contrary result
-// comes back at once, so a correct implementation pays the grace period only.
-func blocked(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return false
-	case <-time.After(100 * time.Millisecond):
-		return true
+// waitContended blocks until a second mutation of documentID is waiting for the
+// turn the first one holds. It fails the test if the second mutation reaches the
+// backend instead (entered closes), or if neither happens in time, so the test
+// cannot pass without having exercised the contention.
+func waitContended[T any, PT statusDesire[T]](
+	t *testing.T, c *CRUD[T, PT], documentID string, entered <-chan struct{},
+) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case <-entered:
+			t.Fatal("a second mutation reached the backend while the first held the document")
+		case <-deadline:
+			t.Fatal("timed out waiting for a second mutation to wait for the document")
+		default:
+		}
+		c.locksMu.Lock()
+		l := c.locks[documentID]
+		waiting := l != nil && l.refs >= 2
+		c.locksMu.Unlock()
+		if waiting {
+			return
+		}
+		time.Sleep(time.Millisecond)
 	}
+}
+
+// joinAll returns a channel that closes when every function has returned, so a
+// test can wait for them with a deadline instead of blocking forever.
+func joinAll(fns ...func()) <-chan struct{} {
+	var wg sync.WaitGroup
+	for _, fn := range fns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return done
 }
 
 // A Create that committed before a Delete but whose response arrives after it
@@ -540,6 +575,9 @@ func TestStatusCache_DelayedCreateResponseDoesNotResurrect(t *testing.T) {
 	ctx := context.Background()
 	committed := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCreate := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseCreate)
 	deleteInner := make(chan struct{})
 	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
 	c := newApplyCache(inner)
@@ -549,27 +587,22 @@ func TestStatusCache_DelayedCreateResponseDoesNotResurrect(t *testing.T) {
 	}
 	inner.afterDelete = func() { close(deleteInner) }
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	creating := joinAll(func() {
 		if _, err := c.Create(ctx, applyStatus("a", time.Time{}, t1, succeeded())); err != nil {
 			t.Errorf("Create: %v", err)
 		}
-	}()
+	})
 	waitOrTimeout(t, committed, "the Create to commit")
-	go func() {
-		defer wg.Done()
+	deleting := joinAll(func() {
 		if err := c.Delete(ctx, "a"); err != nil {
 			t.Errorf("Delete: %v", err)
 		}
-	}()
-	// The Delete is behind the Create and must not reach the backend yet.
-	if !blocked(deleteInner) {
-		t.Error("Delete reached the backend while a Create of the same document was in flight")
-	}
-	close(release)
-	wg.Wait()
+	})
+	// The Delete must be waiting behind the Create, not at the backend.
+	waitContended(t, c, "a", deleteInner)
+	releaseCreate()
+	waitOrTimeout(t, creating, "the Create to return")
+	waitOrTimeout(t, deleting, "the Delete to return")
 	wantAbsent(t, c, "a")
 }
 
@@ -580,6 +613,9 @@ func TestStatusCache_DelayedDeleteResponseKeepsRecreatedSummary(t *testing.T) {
 	ctx := context.Background()
 	committed := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseDelete := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseDelete)
 	createInner := make(chan struct{})
 	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t2, t2, succeeded())}
 	c := newApplyCache(inner)
@@ -589,26 +625,21 @@ func TestStatusCache_DelayedDeleteResponseKeepsRecreatedSummary(t *testing.T) {
 	}
 	inner.afterCreate = func() { close(createInner) }
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	deleting := joinAll(func() {
 		if err := c.Delete(ctx, "a"); err != nil {
 			t.Errorf("Delete: %v", err)
 		}
-	}()
+	})
 	waitOrTimeout(t, committed, "the Delete to commit")
-	go func() {
-		defer wg.Done()
+	creating := joinAll(func() {
 		if _, err := c.Create(ctx, applyStatus("a", time.Time{}, t2, succeeded())); err != nil {
 			t.Errorf("Create: %v", err)
 		}
-	}()
-	if !blocked(createInner) {
-		t.Error("Create reached the backend while a Delete of the same document was in flight")
-	}
-	close(release)
-	wg.Wait()
+	})
+	waitContended(t, c, "a", createInner)
+	releaseDelete()
+	waitOrTimeout(t, deleting, "the Delete to return")
+	waitOrTimeout(t, creating, "the Create to return")
 	wantSummary(t, c, "a", metrics.StatusSummary{ObservedDesireUpdateTime: t2, State: metrics.DesireStateSuccessful})
 }
 
@@ -617,37 +648,45 @@ func TestStatusCache_DelayedDeleteResponseKeepsRecreatedSummary(t *testing.T) {
 func TestStatusCache_LockWaitHonoursContextAndIsFreed(t *testing.T) {
 	committed := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCreate := func() { releaseOnce.Do(func() { close(release) }) }
+	// Release on failure too, so a lock that ignores cancellation cannot hang
+	// the suite.
+	t.Cleanup(releaseCreate)
 	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
 	c := newApplyCache(inner)
 	inner.afterCreate = func() {
 		close(committed)
 		<-release
 	}
+	var reached atomic.Bool
+	inner.afterDelete = func() { reached.Store(true) }
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	creating := joinAll(func() {
 		if _, err := c.Create(context.Background(), applyStatus("a", time.Time{}, t1, succeeded())); err != nil {
 			t.Errorf("Create: %v", err)
 		}
-	}()
+	})
 	waitOrTimeout(t, committed, "the Create to commit")
 
-	reached := false
-	inner.mu.Lock()
-	inner.afterDelete = func() { reached = true }
-	inner.mu.Unlock()
 	waiter, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if err := c.Delete(waiter, "a"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Delete error = %v, want the context's deadline error", err)
+	result := make(chan error, 1)
+	go func() { result <- c.Delete(waiter, "a") }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Delete error = %v, want the context's deadline error", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Delete ignored its context's deadline while waiting for the document")
 	}
-	if reached {
+	if reached.Load() {
 		t.Error("an abandoned Delete reached the backend")
 	}
 
-	close(release)
-	waitOrTimeout(t, done, "the Create to return")
+	releaseCreate()
+	waitOrTimeout(t, creating, "the Create to return")
 	if err := c.Delete(context.Background(), "a"); err != nil {
 		t.Fatalf("Delete after the wait was abandoned: %v", err)
 	}

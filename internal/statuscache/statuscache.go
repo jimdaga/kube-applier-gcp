@@ -215,6 +215,10 @@ func (c *CRUD[T, PT]) endRead(start uint64) {
 		c.tombLog[0] = tombstone{}
 		c.tombLog = c.tombLog[1:]
 	}
+	if len(c.tombLog) == 0 {
+		// Popping leaves an empty slice that still holds the backing array.
+		c.tombLog = nil
+	}
 }
 
 // upsert records the summary of obj, the result of this process's own write or

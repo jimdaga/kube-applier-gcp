@@ -819,6 +819,35 @@ func TestStatusCache_SupersededTombstoneKeepsNewerRemoval(t *testing.T) {
 	}
 }
 
+// Dropping the last log entry while a newer read is still in flight must not
+// leave an empty slice holding the whole backing array, which would stay
+// allocated through the idle cache after that read finishes.
+func TestStatusCache_DrainedTombstoneLogReleasesBackingArray(t *testing.T) {
+	ctx := context.Background()
+	c := newApplyCache(&faultyCRUD[kubeapplier.ApplyDesire]{})
+
+	first := c.beginRead()
+	for i := range 100 {
+		if err := c.Delete(ctx, fmt.Sprintf("gone-%d", i)); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+	}
+	// The newer read starts after every removal, so ending the first read drops
+	// them all while a read is still active.
+	second := c.beginRead()
+	c.endRead(first)
+	if len(c.tombstones) != 0 || len(c.tombLog) != 0 {
+		t.Fatalf("holds %d tombstones and %d log entries, want none", len(c.tombstones), len(c.tombLog))
+	}
+	if c.tombLog != nil {
+		t.Errorf("drained log keeps a backing array of capacity %d, want nil", cap(c.tombLog))
+	}
+	c.endRead(second)
+	if c.tombLog != nil {
+		t.Errorf("idle cache keeps a log backing array of capacity %d, want nil", cap(c.tombLog))
+	}
+}
+
 func TestStatusCache_PassThrough(t *testing.T) {
 	ctx := context.Background()
 	errGet := errors.New("get failed")

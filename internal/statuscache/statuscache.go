@@ -124,7 +124,7 @@ func NewCRUD[T any, PT statusDesire[T]](
 
 // lockDocument waits for its turn to mutate documentID and returns the function
 // that gives the turn up. It returns ctx's error, with no lock held, if ctx
-// ends first. An empty documentID is not serialised: the inner CRUD rejects it.
+// ends before the turn is granted, or is already over when it is. An empty documentID is not serialised: the inner CRUD rejects it.
 func (c *CRUD[T, PT]) lockDocument(ctx context.Context, documentID string) (func(), error) {
 	if documentID == "" {
 		return func() {}, nil
@@ -140,14 +140,19 @@ func (c *CRUD[T, PT]) lockDocument(ctx context.Context, documentID string) (func
 
 	select {
 	case l.ch <- struct{}{}:
-		return func() {
-			<-l.ch
-			c.releaseDocument(documentID, l)
-		}, nil
+		// select picks at random when both cases are ready, so a context that
+		// ended while the turn was free can still win the send. Honour it.
+		if ctx.Err() == nil {
+			return func() {
+				<-l.ch
+				c.releaseDocument(documentID, l)
+			}, nil
+		}
+		<-l.ch
 	case <-ctx.Done():
-		c.releaseDocument(documentID, l)
-		return nil, fmt.Errorf("wait to mutate status document: %w", context.Cause(ctx))
 	}
+	c.releaseDocument(documentID, l)
+	return nil, fmt.Errorf("wait to mutate status document: %w", context.Cause(ctx))
 }
 
 // releaseDocument drops one reference to l and frees it when it is unused.

@@ -698,6 +698,41 @@ func TestStatusCache_LockWaitHonoursContextAndIsFreed(t *testing.T) {
 	}
 }
 
+// A context that is already over never reaches the backend, even when the
+// document is free and the lock could be taken: select chooses at random among
+// ready cases, so the check is repeated to make a missing guard certain to show.
+func TestStatusCache_CancelledContextNeverReachesBackend(t *testing.T) {
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{createObj: applyStatus("a", t1, t1, succeeded())}
+	c := newApplyCache(inner)
+	var reached atomic.Int64
+	inner.afterCreate = func() { reached.Add(1) }
+	inner.afterDelete = func() { reached.Add(1) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 100 {
+		if _, err := c.Create(ctx, applyStatus("a", time.Time{}, t1, succeeded())); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Create error = %v, want the context's cancellation", err)
+		}
+		if err := c.Delete(ctx, "a"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Delete error = %v, want the context's cancellation", err)
+		}
+	}
+	if n := reached.Load(); n != 0 {
+		t.Errorf("%d mutations with a cancelled context reached the backend", n)
+	}
+	// Every abandoned attempt gave its turn and its reference back, so a live
+	// caller is not blocked and nothing is left behind.
+	if _, err := c.Create(context.Background(), applyStatus("a", time.Time{}, t1, succeeded())); err != nil {
+		t.Fatalf("Create after cancelled attempts: %v", err)
+	}
+	c.locksMu.Lock()
+	defer c.locksMu.Unlock()
+	if len(c.locks) != 0 {
+		t.Errorf("idle cache holds %d document locks, want none", len(c.locks))
+	}
+}
+
 // Mutations with no document ID are not serialised and the inner CRUD reports
 // the problem itself, with no lock left behind.
 func TestStatusCache_EmptyDocumentIDNotSerialised(t *testing.T) {

@@ -57,11 +57,19 @@ type CRUD[T any, PT statusDesire[T]] struct {
 	// that happened after the read started is stale and must not undo it, and a
 	// NotFound must not remove an entry written after the read started.
 	// Tombstones are dropped as soon as no in-flight read predates them, so the
-	// bookkeeping is bounded by the reads in flight, not by the desires ever
-	// deleted. All three fields are guarded by mu.
-	seq        uint64
-	active     map[uint64]int
-	tombstones map[string]uint64
+	// bookkeeping is bounded by the removals made during one read, not by the
+	// desires ever deleted. tombLog lists the tombstones in the order they were
+	// made, which is seq order, so dropping them is popping from the front: a
+	// read completing never rescans tombstones that must stay. A tombstone is
+	// superseded when its document is removed again, in which case only the
+	// newer one is in tombstones and the older log entry is skipped. cleanupSteps
+	// counts the log entries examined, so a test can pin that cost. All of these
+	// fields are guarded by mu.
+	seq          uint64
+	active       map[uint64]int
+	tombstones   map[string]uint64
+	tombLog      []tombstone
+	cleanupSteps uint64
 
 	// Create, Replace and Delete cannot tell the order in which concurrent
 	// mutations of one document committed in the backend: a response can arrive
@@ -73,6 +81,12 @@ type CRUD[T any, PT statusDesire[T]] struct {
 	// locksMu.
 	locksMu sync.Mutex
 	locks   map[string]*documentLock
+}
+
+// tombstone is one entry of the removal log: documentID was removed at seq.
+type tombstone struct {
+	documentID string
+	seq        uint64
 }
 
 // documentLock serialises the mutations of one document. ch is a one-slot
@@ -163,28 +177,38 @@ func (c *CRUD[T, PT]) beginRead() uint64 {
 }
 
 // endRead unregisters a read and forgets the tombstones no remaining read can
-// still be misled by.
+// still be misled by. Tombstones are logged in seq order, so only the front of
+// the log is ever examined: the work is amortised over the removals, however
+// long another read stays in flight.
 func (c *CRUD[T, PT]) endRead(start uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.active[start]--; c.active[start] <= 0 {
 		delete(c.active, start)
 	}
-	if len(c.tombstones) == 0 {
+	if len(c.tombLog) == 0 {
 		return
 	}
 	if len(c.active) == 0 {
 		clear(c.tombstones)
+		c.tombLog = nil
 		return
 	}
 	oldest := ^uint64(0)
 	for s := range c.active {
 		oldest = min(oldest, s)
 	}
-	for id, at := range c.tombstones {
-		if at <= oldest {
-			delete(c.tombstones, id)
+	for len(c.tombLog) > 0 {
+		c.cleanupSteps++
+		head := c.tombLog[0]
+		if head.seq > oldest {
+			break
 		}
+		if c.tombstones[head.documentID] == head.seq {
+			delete(c.tombstones, head.documentID)
+		}
+		c.tombLog[0] = tombstone{}
+		c.tombLog = c.tombLog[1:]
 	}
 }
 
@@ -241,6 +265,7 @@ func (c *CRUD[T, PT]) removeLocked(documentID string) {
 	delete(c.entries, documentID)
 	if len(c.active) > 0 {
 		c.tombstones[documentID] = c.seq
+		c.tombLog = append(c.tombLog, tombstone{documentID: documentID, seq: c.seq})
 	}
 }
 

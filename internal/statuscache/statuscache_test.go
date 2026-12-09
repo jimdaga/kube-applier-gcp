@@ -676,6 +676,75 @@ func TestStatusCache_EmptyDocumentIDNotSerialised(t *testing.T) {
 	}
 }
 
+// One read that stays in flight while many documents are deleted and many
+// other reads complete must not make each completion rescan the tombstones it
+// cannot drop: the cleanup work stays linear in the removals, not quadratic.
+func TestStatusCache_StuckReadDoesNotRescanTombstones(t *testing.T) {
+	const removals = 2000
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{
+		listObjs: []*kubeapplier.ApplyDesire{applyStatus("kept", t1, t1, succeeded())},
+		getObj:   applyStatus("other", t1, t1, succeeded()),
+	}
+	c := newApplyCache(inner)
+	inner.afterList = func() {
+		// This List is the stuck read. Every other read finishes while it runs.
+		for i := range removals {
+			if err := c.Delete(ctx, fmt.Sprintf("gone-%d", i)); err != nil {
+				t.Errorf("Delete: %v", err)
+			}
+			if _, err := c.Get(ctx, "other"); err != nil {
+				t.Errorf("Get: %v", err)
+			}
+		}
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+		if len(c.tombstones) != removals || len(c.tombLog) != removals {
+			t.Errorf("mid-read cache holds %d tombstones and %d log entries, want %d of each",
+				len(c.tombstones), len(c.tombLog), removals)
+		}
+		if limit := uint64(4 * removals); c.cleanupSteps > limit {
+			t.Errorf("%d reads completing examined %d tombstones, want at most %d",
+				removals, c.cleanupSteps, limit)
+		}
+	}
+	if _, err := c.List(ctx); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(c.tombstones) != 0 || len(c.tombLog) != 0 || len(c.active) != 0 {
+		t.Fatalf("idle cache holds %d tombstones, %d log entries and %d reads, want none",
+			len(c.tombstones), len(c.tombLog), len(c.active))
+	}
+}
+
+// A document removed twice while reads are in flight keeps its newer tombstone
+// when the older log entry is dropped, so a read that predates the second
+// removal is still refused.
+func TestStatusCache_SupersededTombstoneKeepsNewerRemoval(t *testing.T) {
+	ctx := context.Background()
+	inner := &faultyCRUD[kubeapplier.ApplyDesire]{}
+	c := newApplyCache(inner)
+
+	first := c.beginRead()
+	if err := c.Delete(ctx, "x"); err != nil {
+		t.Fatalf("first Delete: %v", err)
+	}
+	second := c.beginRead()
+	if err := c.Delete(ctx, "x"); err != nil {
+		t.Fatalf("second Delete: %v", err)
+	}
+	// Ending the first read drops the log entry of the first removal only.
+	c.endRead(first)
+	c.upsertRead(applyStatus("x", t1, t1, succeeded()), second)
+	wantAbsent(t, c, "x")
+
+	c.endRead(second)
+	if len(c.tombstones) != 0 || len(c.tombLog) != 0 || len(c.active) != 0 {
+		t.Fatalf("idle cache holds %d tombstones, %d log entries and %d reads, want none",
+			len(c.tombstones), len(c.tombLog), len(c.active))
+	}
+}
+
 func TestStatusCache_PassThrough(t *testing.T) {
 	ctx := context.Background()
 	errGet := errors.New("get failed")

@@ -308,6 +308,12 @@ func TestPodMonitoringRejectsBadValues(t *testing.T) {
 		args []string
 		want string
 	}{
+		// A string is truthy in Go templates even when it reads "false".
+		{
+			name: "enabled_string_false",
+			args: []string{"--set-string", "podMonitoring.enabled=false"},
+			want: "podMonitoring.enabled must be a boolean",
+		},
 		{
 			name: "empty_allowlist",
 			args: []string{"--set-json", `podMonitoring.keepPrefixes=[]`},

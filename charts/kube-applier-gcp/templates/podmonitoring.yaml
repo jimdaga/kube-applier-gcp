@@ -1,3 +1,11 @@
+{{- /*
+enabled must be a real boolean: every non-empty string is truthy, so a string
+"false" (Argo CD forceString parameters, quoted values files) would otherwise
+switch collection on and fail installs on clusters without the GMP CRD.
+*/ -}}
+{{- if not (kindIs "bool" .Values.podMonitoring.enabled) }}
+{{- fail "podMonitoring.enabled must be a boolean (true or false)" }}
+{{- end }}
 {{- if .Values.podMonitoring.enabled }}
 {{- /*
 Guards sit inside the gate so a disabled chart never evaluates them. An empty

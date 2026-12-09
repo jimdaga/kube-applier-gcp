@@ -872,6 +872,50 @@ func TestStatusCache_ClientWrapsOnce(t *testing.T) {
 	}
 }
 
+// gatedCreateCRUD holds the response of the first Create, after the backend has
+// committed it, until release is closed, so the test can keep a writer
+// operation in flight while a gather runs.
+type gatedCreateCRUD struct {
+	database.ResourceCRUD[kubeapplier.ApplyDesire]
+
+	t       *testing.T
+	once    sync.Once
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (g *gatedCreateCRUD) Create(
+	ctx context.Context, obj *kubeapplier.ApplyDesire,
+) (*kubeapplier.ApplyDesire, error) {
+	created, err := g.ResourceCRUD.Create(ctx, obj)
+	g.once.Do(func() {
+		close(g.entered)
+		select {
+		case <-g.release:
+		case <-time.After(10 * time.Second):
+			g.t.Error("no gather completed while a writer operation was in flight")
+		}
+	})
+	return created, err
+}
+
+// checkContention fails the test unless err is nil or one of the outcomes op
+// can legitimately return when writers race on the same documents. It is safe
+// to call from any goroutine.
+func checkContention(t *testing.T, op string, err error) {
+	t.Helper()
+	switch {
+	case err == nil:
+	case op == "Create" && status.Code(err) == codes.AlreadyExists:
+	case op == "Get" && database.IsNotFoundError(err):
+	case op == "Replace" && (database.IsNotFoundError(err) || database.IsPreconditionFailedError(err)):
+	case op == "Delete" && database.IsNotFoundError(err):
+	default:
+		// List has no contention outcome, so any List error lands here.
+		t.Errorf("%s: unexpected error: %v", op, err)
+	}
+}
+
 func TestStatusCache_RaceWithCollect(t *testing.T) {
 	const (
 		documents  = 8
@@ -879,8 +923,12 @@ func TestStatusCache_RaceWithCollect(t *testing.T) {
 		writers    = 4
 	)
 	ctx := context.Background()
-	inner := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
-	c := newApplyCache(inner)
+	fake := listertesting.NewFakeCRUD[kubeapplier.ApplyDesire, *kubeapplier.ApplyDesire]()
+	release := make(chan struct{})
+	gate := &gatedCreateCRUD{
+		ResourceCRUD: fake, t: t, entered: make(chan struct{}), release: release,
+	}
+	c := newApplyCache(gate)
 
 	specs := make([]metrics.SpecView, 0, documents)
 	for i := range documents {
@@ -905,27 +953,33 @@ func TestStatusCache_RaceWithCollect(t *testing.T) {
 		wg       sync.WaitGroup
 		done     atomic.Bool
 		gathers  atomic.Int64
+		overlaps atomic.Int64
 		failures atomic.Int64
 	)
 
-	// Writers exercise every decorator method concurrently. Precondition and
-	// not-found failures are expected under contention and ignored.
+	// Writers exercise every decorator method concurrently. Only the outcomes
+	// contention can produce are tolerated; anything else fails the test.
 	for w := range writers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := range iterations {
 				id := fmt.Sprintf("doc-%d", (i+w)%documents)
-				_, _ = c.Create(ctx, applyStatus(id, time.Time{}, base, succeeded()))
-				if got, err := c.Get(ctx, id); err == nil {
+				_, err := c.Create(ctx, applyStatus(id, time.Time{}, base, succeeded()))
+				checkContention(t, "Create", err)
+				got, err := c.Get(ctx, id)
+				checkContention(t, "Get", err)
+				if err == nil {
 					got.Status.Conditions = []metav1.Condition{failed(), degradedTrue()}
-					_, _ = c.Replace(ctx, got)
+					_, err = c.Replace(ctx, got)
+					checkContention(t, "Replace", err)
 				}
 				if i%7 == 0 {
-					_, _ = c.List(ctx)
+					_, err = c.List(ctx)
+					checkContention(t, "List", err)
 				}
 				if i%5 == 0 {
-					_ = c.Delete(ctx, id)
+					checkContention(t, "Delete", c.Delete(ctx, id))
 				}
 			}
 		}()
@@ -934,10 +988,24 @@ func TestStatusCache_RaceWithCollect(t *testing.T) {
 	gatherDone := make(chan struct{})
 	go func() {
 		defer close(gatherDone)
-		for !done.Load() {
+		var releaseOnce sync.Once
+		// A gather that starts once the first Create is in flight and ends while
+		// it is still held overlaps a writer operation; only then is it let go.
+		defer releaseOnce.Do(func() { close(release) })
+		select {
+		case <-gate.entered:
+		case <-time.After(10 * time.Second):
+			t.Error("no writer operation went in flight")
+			return
+		}
+		for first := true; first || !done.Load(); first = false {
 			counts := metricstest.GaugeSeriesFrom(t, reg, "kube_applier_desires")
 			lag := metricstest.GaugeSeriesFrom(t, reg, "kube_applier_desire_convergence_lag_seconds")
 			gathers.Add(1)
+			if first {
+				overlaps.Add(1)
+				releaseOnce.Do(func() { close(release) })
+			}
 
 			var total float64
 			for _, v := range counts {
@@ -949,7 +1017,11 @@ func TestStatusCache_RaceWithCollect(t *testing.T) {
 				failures.Add(1)
 				t.Errorf("counts = %v, want 3 series summing to at most %d", counts, documents)
 			}
-			if got := lag[metricstest.Key("desire_type", "apply")]; got < 0 || got > 60 {
+			got, ok := lag[metricstest.Key("desire_type", "apply")]
+			if !ok {
+				failures.Add(1)
+				t.Errorf("lag series is absent from %v", lag)
+			} else if got < 0 || got > 60 {
 				failures.Add(1)
 				t.Errorf("lag = %v, want within [0, 60]", got)
 			}
@@ -960,8 +1032,8 @@ func TestStatusCache_RaceWithCollect(t *testing.T) {
 	done.Store(true)
 	<-gatherDone
 
-	if gathers.Load() == 0 {
-		t.Fatal("no gather ran concurrently with the writers")
+	if overlaps.Load() == 0 || gathers.Load() == 0 {
+		t.Fatal("no gather ran while a writer operation was in flight")
 	}
 	if failures.Load() != 0 {
 		t.Fatalf("%d gathers failed their invariants", failures.Load())

@@ -50,19 +50,7 @@ func (o *Options) Run(ctx context.Context) error {
 	wg := sync.WaitGroup{}
 
 	if o.HealthzServerListenAddress != "" {
-		healthGauge := newHealthGauge(o.metricsRegisterer())
-		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-			if err := electionChecker.Check(r); err != nil {
-				logger.Error(err, "readiness probe failed")
-				http.Error(w, "lease not renewed", http.StatusServiceUnavailable)
-				healthGauge.Set(0)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			healthGauge.Set(1)
-		})
-		healthzServer = &http.Server{Addr: o.HealthzServerListenAddress, Handler: mux}
+		healthzServer = &http.Server{Addr: o.HealthzServerListenAddress, Handler: o.newHealthzMux(logger, electionChecker)}
 		wg.Add(1)
 		go func() {
 			defer kuberuntime.HandleCrash()
@@ -73,12 +61,7 @@ func (o *Options) Run(ctx context.Context) error {
 	}
 
 	if o.MetricsServerListenAddress != "" {
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.InstrumentMetricHandler(
-			o.metricsRegisterer(),
-			promhttp.HandlerFor(prometheus.Gatherers{o.metricsGatherer()}, promhttp.HandlerOpts{}),
-		))
-		metricsServer = &http.Server{Addr: o.MetricsServerListenAddress, Handler: mux}
+		metricsServer = &http.Server{Addr: o.MetricsServerListenAddress, Handler: o.newMetricsMux()}
 		wg.Add(1)
 		go func() {
 			defer kuberuntime.HandleCrash()
@@ -186,8 +169,43 @@ func (o *Options) runControllersUnderLeaderElection(
 	return nil
 }
 
-// newHealthGauge builds the kube_applier_health gauge on reg. It is a seam so
-// the exposition test can register the same family Run exposes.
+// healthChecker is the part of the leader-election health adaptor that the
+// /healthz handler needs.
+type healthChecker interface {
+	Check(req *http.Request) error
+}
+
+// newHealthzMux builds the /healthz handler, including the kube_applier_health
+// gauge it drives. Run serves it, and the exposition test serves the same mux,
+// so a change to how the gauge is registered or set shows up in both.
+func (o *Options) newHealthzMux(logger klog.Logger, checker healthChecker) *http.ServeMux {
+	healthGauge := newHealthGauge(o.metricsRegisterer())
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if err := checker.Check(r); err != nil {
+			logger.Error(err, "readiness probe failed")
+			http.Error(w, "lease not renewed", http.StatusServiceUnavailable)
+			healthGauge.Set(0)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		healthGauge.Set(1)
+	})
+	return mux
+}
+
+// newMetricsMux builds the /metrics handler. Run serves it, and the exposition
+// test scrapes the same mux, so the test sees what Prometheus would see.
+func (o *Options) newMetricsMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(
+		o.metricsRegisterer(),
+		promhttp.HandlerFor(prometheus.Gatherers{o.metricsGatherer()}, promhttp.HandlerOpts{}),
+	))
+	return mux
+}
+
+// newHealthGauge builds the kube_applier_health gauge on reg.
 func newHealthGauge(reg prometheus.Registerer) prometheus.Gauge {
 	return promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 		Name: "kube_applier_health", Help: "kube_applier_health is 1 when healthy",

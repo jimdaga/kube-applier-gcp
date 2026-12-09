@@ -28,6 +28,7 @@ import (
 
 	controllerutil "github.com/openshift-online/kube-applier-gcp/internal/controllerutils"
 	"github.com/openshift-online/kube-applier-gcp/internal/database"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/conditions"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/desirestatuscleanup"
@@ -205,19 +206,32 @@ func (c *DeleteDesireController) processNext(ctx context.Context) bool {
 }
 
 // SyncOnce performs a single reconcile pass for the named DeleteDesire.
-func (c *DeleteDesireController) SyncOnce(ctx context.Context, key keys.DeleteDesireKey) error {
+//
+// Every pass, including early returns and panics, is counted exactly once in
+// kube_applier_sync_total through the deferred RecordSync.
+func (c *DeleteDesireController) SyncOnce(ctx context.Context, key keys.DeleteDesireKey) (retErr error) {
+	var outcome metrics.SyncOutcome
+	defer metrics.RecordSync(metrics.DesireTypeDelete, &outcome, &retErr)
+
 	desire, err := c.specFetcher.Fetch(ctx, key)
 	if database.IsNotFoundError(err) {
-		return c.cleaner.DeleteStatus(ctx, key.Name)
+		if err := c.cleaner.DeleteStatus(ctx, key.Name); err != nil {
+			outcome.Set(metrics.ReasonStatusWriteFailed)
+			return err
+		}
+		outcome.Set(metrics.ReasonSpecDeleted)
+		return nil
 	}
 	if err != nil {
+		outcome.Set(metrics.ReasonSpecFetchFailed)
 		return err
 	}
 	if desire == nil {
+		outcome.Set(metrics.ReasonSkipped)
 		return nil
 	}
 
-	mutate, syncErr := c.evaluate(ctx, desire)
+	mutate, evalReason, syncErr := c.evaluate(ctx, desire)
 
 	statusErr := c.writer.UpdateStatus(ctx, key, func(d *kubeapplier.DeleteDesire) {
 		d.SetDocumentID(desire.GetDocumentID())
@@ -226,18 +240,31 @@ func (c *DeleteDesireController) SyncOnce(ctx context.Context, key keys.DeleteDe
 		mutate(d)
 	})
 
+	// Decide the reason from each error separately, before they are joined: the
+	// primary reconcile failure wins over a status write failure.
+	switch {
+	case syncErr != nil:
+		outcome.Set(evalReason)
+	case statusErr != nil:
+		outcome.Set(metrics.ReasonStatusWriteFailed)
+	default:
+		outcome.Set(evalReason)
+	}
+
 	return errors.Join(syncErr, statusErr)
 }
 
-// evaluate runs the state machine for one DeleteDesire.
-func (c *DeleteDesireController) evaluate(ctx context.Context, d *kubeapplier.DeleteDesire) (desirestatuswriter.MutateFunc[kubeapplier.DeleteDesire], error) {
+// evaluate runs the state machine for one DeleteDesire. Next to the mutate func
+// and the error it returns the metrics reason of the pass, so the sync metric
+// never has to parse condition strings.
+func (c *DeleteDesireController) evaluate(ctx context.Context, d *kubeapplier.DeleteDesire) (desirestatuswriter.MutateFunc[kubeapplier.DeleteDesire], metrics.Reason, error) {
 	target := d.Spec.TargetItem
 	if len(target.Resource) == 0 || len(target.Version) == 0 || len(target.Name) == 0 {
 		err := conditions.NewPreCheckError(errors.New("spec.targetItem requires version, resource, and name"))
 		return func(d *kubeapplier.DeleteDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, err)
 			conditions.SetDegraded(&d.Status.Conditions, classifyAsDegraded(err))
-		}, err
+		}, metrics.ReasonForError(err), err
 	}
 
 	gvr := schema.GroupVersionResource{Group: target.Group, Version: target.Version, Resource: target.Resource}
@@ -252,14 +279,14 @@ func (c *DeleteDesireController) evaluate(ctx context.Context, d *kubeapplier.De
 		return func(d *kubeapplier.DeleteDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, nil)
 			conditions.SetDegraded(&d.Status.Conditions, nil)
-		}, nil
+		}, metrics.ReasonNoErrors, nil
 	}
 	if getErr != nil {
 		err := fmt.Errorf("get target: %w", getErr)
 		return func(d *kubeapplier.DeleteDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, err)
 			conditions.SetDegraded(&d.Status.Conditions, classifyAsDegraded(err))
-		}, err
+		}, metrics.ReasonForError(err), err
 	}
 
 	if dt := got.GetDeletionTimestamp(); dt != nil {
@@ -267,7 +294,7 @@ func (c *DeleteDesireController) evaluate(ctx context.Context, d *kubeapplier.De
 		return func(d *kubeapplier.DeleteDesire) {
 			conditions.SetSuccessfulWaitingForDeletion(&d.Status.Conditions, *dt, uid)
 			conditions.SetDegraded(&d.Status.Conditions, nil)
-		}, nil
+		}, metrics.ReasonWaitingForDeletion, nil
 	}
 
 	if delErr := kubeResourceAccessor.Delete(ctx, target.Name, metav1.DeleteOptions{}); delErr != nil {
@@ -275,13 +302,13 @@ func (c *DeleteDesireController) evaluate(ctx context.Context, d *kubeapplier.De
 			return func(d *kubeapplier.DeleteDesire) {
 				conditions.SetSuccessful(&d.Status.Conditions, nil)
 				conditions.SetDegraded(&d.Status.Conditions, nil)
-			}, nil
+			}, metrics.ReasonNoErrors, nil
 		}
 		err := fmt.Errorf("delete target: %w", delErr)
 		return func(d *kubeapplier.DeleteDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, err)
 			conditions.SetDegraded(&d.Status.Conditions, classifyAsDegraded(err))
-		}, err
+		}, metrics.ReasonForError(err), err
 	}
 
 	post, postErr := kubeResourceAccessor.Get(ctx, target.Name, metav1.GetOptions{})
@@ -289,14 +316,14 @@ func (c *DeleteDesireController) evaluate(ctx context.Context, d *kubeapplier.De
 		return func(d *kubeapplier.DeleteDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, nil)
 			conditions.SetDegraded(&d.Status.Conditions, nil)
-		}, nil
+		}, metrics.ReasonNoErrors, nil
 	}
 	if postErr != nil {
 		err := fmt.Errorf("post-delete get: %w", postErr)
 		return func(d *kubeapplier.DeleteDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, err)
 			conditions.SetDegraded(&d.Status.Conditions, classifyAsDegraded(err))
-		}, err
+		}, metrics.ReasonForError(err), err
 	}
 	dt := post.GetDeletionTimestamp()
 	uid := post.GetUID()
@@ -307,7 +334,7 @@ func (c *DeleteDesireController) evaluate(ctx context.Context, d *kubeapplier.De
 	return func(d *kubeapplier.DeleteDesire) {
 		conditions.SetSuccessfulWaitingForDeletion(&d.Status.Conditions, *dt, uid)
 		conditions.SetDegraded(&d.Status.Conditions, nil)
-	}, nil
+	}, metrics.ReasonWaitingForDeletion, nil
 }
 
 func classifyAsDegraded(err error) error {

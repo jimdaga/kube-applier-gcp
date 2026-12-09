@@ -28,6 +28,7 @@ import (
 
 	"github.com/openshift-online/kube-applier-gcp/internal/controllerutils"
 	"github.com/openshift-online/kube-applier-gcp/internal/database"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/conditions"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/desirestatuscleanup"
@@ -222,15 +223,28 @@ func (c *ApplyDesireController) processNext(ctx context.Context) bool {
 }
 
 // SyncOnce performs a single reconcile pass for the named ApplyDesire.
-func (c *ApplyDesireController) SyncOnce(ctx context.Context, key keys.ApplyDesireKey) error {
+//
+// Every pass, including early returns and panics, is counted exactly once in
+// kube_applier_sync_total through the deferred RecordSync.
+func (c *ApplyDesireController) SyncOnce(ctx context.Context, key keys.ApplyDesireKey) (retErr error) {
+	var outcome metrics.SyncOutcome
+	defer metrics.RecordSync(metrics.DesireTypeApply, &outcome, &retErr)
+
 	desire, err := c.specFetcher.Fetch(ctx, key)
 	if database.IsNotFoundError(err) {
-		return c.cleaner.DeleteStatus(ctx, key.Name)
+		if err := c.cleaner.DeleteStatus(ctx, key.Name); err != nil {
+			outcome.Set(metrics.ReasonStatusWriteFailed)
+			return err
+		}
+		outcome.Set(metrics.ReasonSpecDeleted)
+		return nil
 	}
 	if err != nil {
+		outcome.Set(metrics.ReasonSpecFetchFailed)
 		return err
 	}
 	if desire == nil {
+		outcome.Set(metrics.ReasonSkipped)
 		return nil
 	}
 
@@ -245,6 +259,17 @@ func (c *ApplyDesireController) SyncOnce(ctx context.Context, key keys.ApplyDesi
 		conditions.SetSuccessful(&d.Status.Conditions, syncErr)
 		conditions.SetDegraded(&d.Status.Conditions, classifyAsDegraded(syncErr))
 	})
+
+	// Decide the reason from each error separately, before they are joined: the
+	// primary reconcile failure wins over a status write failure.
+	switch {
+	case syncErr != nil:
+		outcome.Set(metrics.ReasonForError(syncErr))
+	case statusErr != nil:
+		outcome.Set(metrics.ReasonStatusWriteFailed)
+	default:
+		outcome.Set(metrics.ReasonNoErrors)
+	}
 
 	return errors.Join(syncErr, statusErr)
 }

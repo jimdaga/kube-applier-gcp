@@ -26,11 +26,21 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/openshift-online/kube-applier-gcp/internal/database"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/conditions"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/desirestatuswriter"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/keys"
 )
+
+// QueueName is the workqueue name shared by every per-ReadDesire child. Using
+// one fixed name keeps the workqueue_* series bounded and free of document,
+// cluster and nodepool identifiers, however many ReadDesires exist. Adds,
+// retries, queue_duration, work_duration and depth aggregate correctly across
+// children. workqueue_unfinished_work_seconds and
+// workqueue_longest_running_processor_seconds are set-style gauges, so they
+// show only the last child queue to write; that is accepted (D-12).
+const QueueName = "ReadDesireKubernetesController"
 
 // ResyncDuration is how often a ReadDesireKubernetesController re-evaluates
 // even without a fresh kube event, so a missing target object can be reflected
@@ -95,7 +105,7 @@ func NewReadDesireKubernetesController(
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[keys.ReadDesireKey](),
 			workqueue.TypedRateLimitingQueueConfig[keys.ReadDesireKey]{
-				Name: fmt.Sprintf("ReadDesireKubernetesController_%s_%s_%s", key.ClusterID, key.NodePoolName, key.Name),
+				Name: QueueName,
 			},
 		),
 		writer: desirestatuswriter.New[kubeapplier.ReadDesire, keys.ReadDesireKey, *kubeapplier.ReadDesire](
@@ -124,7 +134,7 @@ func NewReadDesireKubernetesController(
 // Run starts the per-instance informer and worker. It blocks until ctx is cancelled.
 func (c *ReadDesireKubernetesController) Run(ctx context.Context) {
 	defer utilruntime.HandleCrash()
-	defer c.queue.ShutDown()
+	defer c.retireQueue()
 
 	logger := klog.FromContext(ctx).WithValues("readDesire", c.key.Name, "cluster", c.key.ClusterID)
 	ctx = klog.NewContext(ctx, logger)
@@ -167,6 +177,30 @@ func (c *ReadDesireKubernetesController) Run(ctx context.Context) {
 	<-workerDone
 }
 
+// retireQueue shuts the queue down and then discards whatever is still queued.
+//
+// Every ReadDesire child reports into one shared workqueue_depth series (see
+// QueueName). client-go decrements that gauge only in Get, so a key that stays
+// queued when a child stops, for example one re-added by an informer event
+// while the worker was finishing a cancelled pass, would add to the shared
+// series forever and drift it upward as children are retired. Once ShutDown
+// has returned, Add ignores new keys, so draining with Get settles this
+// queue's contribution without touching the series other children use.
+//
+// Callers must have stopped the worker first, so that nothing else is calling
+// Get. Run does so on every path: it either never started the worker or waits
+// for it before returning.
+func (c *ReadDesireKubernetesController) retireQueue() {
+	c.queue.ShutDown()
+	for {
+		key, shutdown := c.queue.Get()
+		if shutdown {
+			return
+		}
+		c.queue.Done(key)
+	}
+}
+
 func (c *ReadDesireKubernetesController) runWorker(ctx context.Context) {
 	for c.processNext(ctx) {
 	}
@@ -193,12 +227,29 @@ func (c *ReadDesireKubernetesController) processNext(ctx context.Context) bool {
 
 // SyncOnce reads the live object from the per-instance informer cache and
 // updates the ReadDesire's status if its KubeContent differs.
-func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
+//
+// Every pass, including early returns and panics, is counted exactly once in
+// kube_applier_sync_total through the deferred RecordSync, with one exception:
+// a pass that returns an error while ctx is cancelled is shutdown noise (the
+// same condition processNext treats as shutdown) and is discarded.
+func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) (retErr error) {
+	var outcome metrics.SyncOutcome
+	defer metrics.RecordSync(metrics.DesireTypeRead, &outcome, &retErr)
+	// Registered after RecordSync, so under LIFO it runs first and can discard
+	// the pass before RecordSync counts it. A nil return or a panic is never
+	// discarded.
+	defer func() {
+		if retErr != nil && ctx.Err() != nil {
+			outcome.Discard()
+		}
+	}()
+
 	if !c.informer.HasSynced() {
 		klog.FromContext(ctx).Info("per-instance informer not yet synced; skipping",
 			"gvr", c.gvr.String(),
 			"namespace", c.target.Namespace,
 			"name", c.target.Name)
+		outcome.Set(metrics.ReasonSkipped)
 		return nil
 	}
 
@@ -206,6 +257,8 @@ func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
 	if database.IsNotFoundError(err) {
 		desire = nil
 	} else if err != nil {
+		// This is the status document, not a spec, so it is a status failure.
+		outcome.Set(metrics.ReasonStatusWriteFailed)
 		return err
 	}
 
@@ -215,25 +268,19 @@ func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
 	}
 	rawObj, exists, err := c.informer.GetStore().GetByKey(storeKey)
 	if err != nil {
-		return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
-			conditions.SetSuccessful(&d.Status.Conditions, fmt.Errorf("read cache: %w", err))
-		})
+		return c.updateStatusWithFailure(ctx, &outcome, fmt.Errorf("read cache: %w", err))
 	}
 
 	var newRaw []byte
 	if exists {
 		obj, ok := rawObj.(*unstructured.Unstructured)
 		if !ok {
-			return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
-				conditions.SetSuccessful(&d.Status.Conditions, conditions.NewPreCheckError(
-					fmt.Errorf("informer cached unexpected type %T", rawObj)))
-			})
+			return c.updateStatusWithFailure(ctx, &outcome, conditions.NewPreCheckError(
+				fmt.Errorf("informer cached unexpected type %T", rawObj)))
 		}
 		newRaw, err = json.Marshal(obj)
 		if err != nil {
-			return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
-				conditions.SetSuccessful(&d.Status.Conditions, fmt.Errorf("marshal observed object: %w", err))
-			})
+			return c.updateStatusWithFailure(ctx, &outcome, fmt.Errorf("marshal observed object: %w", err))
 		}
 	}
 
@@ -242,18 +289,44 @@ func (c *ReadDesireKubernetesController) SyncOnce(ctx context.Context) error {
 		existingRaw = desire.Status.KubeContent.Raw
 	}
 	if bytes.Equal(newRaw, existingRaw) {
-		return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
+		err := c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
 			conditions.SetSuccessful(&d.Status.Conditions, nil)
 		})
+		setWriteOutcome(&outcome, err)
+		return err
 	}
 
-	return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
+	err = c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
 		if newRaw == nil {
 			d.Status.KubeContent = nil
 		} else {
 			d.Status.KubeContent = &runtime.RawExtension{Raw: append([]byte(nil), newRaw...)}
 		}
 		conditions.SetSuccessful(&d.Status.Conditions, nil)
+	})
+	setWriteOutcome(&outcome, err)
+	return err
+}
+
+// setWriteOutcome records the outcome of a status write that follows a
+// successful observation of the target.
+func setWriteOutcome(outcome *metrics.SyncOutcome, writeErr error) {
+	if writeErr != nil {
+		outcome.Set(metrics.ReasonStatusWriteFailed)
+		return
+	}
+	outcome.Set(metrics.ReasonNoErrors)
+}
+
+// updateStatusWithFailure records condErr on the Successful condition and
+// returns the status write result. The metric reason is set from condErr before
+// the write, so a failing write cannot replace it: the pass is counted as the
+// condition-derived failure (D-07) even though the returned error is only the
+// write result, which is nil when the write succeeds.
+func (c *ReadDesireKubernetesController) updateStatusWithFailure(ctx context.Context, outcome *metrics.SyncOutcome, condErr error) error {
+	outcome.Set(metrics.ReasonForError(condErr))
+	return c.updateStatus(ctx, func(d *kubeapplier.ReadDesire) {
+		conditions.SetSuccessful(&d.Status.Conditions, condErr)
 	})
 }
 

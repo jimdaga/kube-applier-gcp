@@ -11,9 +11,10 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 
-	kubeapplier "github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/internal/database"
 	"github.com/openshift-online/kube-applier-gcp/internal/database/listers"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
+	kubeapplier "github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 )
 
 const defaultResyncPeriod = 30 * time.Second
@@ -44,6 +45,7 @@ func NewKubeApplierInformers(specsClient *firestore.Client) KubeApplierInformers
 func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resyncPeriod time.Duration) KubeApplierInformers {
 	applyInf := newDesireInformer(
 		specsClient.Collection(database.CollectionApplyDesires),
+		metrics.CollectionApplyDesires,
 		&kubeapplier.ApplyDesire{},
 		func(snap *firestore.DocumentSnapshot) (runtime.Object, error) {
 			return database.SnapshotToApplyDesire(snap)
@@ -64,6 +66,7 @@ func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resy
 	)
 	deleteInf := newDesireInformer(
 		specsClient.Collection(database.CollectionDeleteDesires),
+		metrics.CollectionDeleteDesires,
 		&kubeapplier.DeleteDesire{},
 		func(snap *firestore.DocumentSnapshot) (runtime.Object, error) {
 			return database.SnapshotToDeleteDesire(snap)
@@ -84,6 +87,7 @@ func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resy
 	)
 	readInf := newDesireInformer(
 		specsClient.Collection(database.CollectionReadDesires),
+		metrics.CollectionReadDesires,
 		&kubeapplier.ReadDesire{},
 		func(snap *firestore.DocumentSnapshot) (runtime.Object, error) {
 			return database.SnapshotToReadDesire(snap)
@@ -113,24 +117,14 @@ func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resy
 }
 
 func newDesireInformer(
-	collection *firestore.CollectionRef,
+	ref *firestore.CollectionRef,
+	collection metrics.Collection,
 	exampleObj runtime.Object,
 	convertFn func(*firestore.DocumentSnapshot) (runtime.Object, error),
 	listFn func([]*firestore.DocumentSnapshot) (runtime.Object, error),
 	resyncPeriod time.Duration,
 ) cache.SharedIndexInformer {
-	lw := &cache.ListWatch{
-		ListWithContextFunc: func(ctx context.Context, _ metav1.ListOptions) (runtime.Object, error) {
-			snaps, err := collection.Documents(ctx).GetAll()
-			if err != nil {
-				return nil, err
-			}
-			return listFn(snaps)
-		},
-		WatchFuncWithContext: func(ctx context.Context, _ metav1.ListOptions) (watch.Interface, error) {
-			return newFirestoreWatcher(ctx, collection, convertFn), nil
-		},
-	}
+	lw := newDesireListWatch(ref, collection, convertFn, listFn)
 	return cache.NewSharedIndexInformerWithOptions(
 		&listWatchWithoutWatchListSemantics{lw},
 		exampleObj,
@@ -138,6 +132,36 @@ func newDesireInformer(
 			ResyncPeriod: resyncPeriod,
 		},
 	)
+}
+
+// newDesireListWatch builds the list and watch functions of one informer. It
+// exists so they can be tested without building an informer. The list function
+// is observed as operation=list on the specs database, so informer relists show
+// up in the Firestore request metrics; collection is the typed label for watch
+// stream errors and is always passed explicitly, never derived from ref.
+func newDesireListWatch(
+	ref *firestore.CollectionRef,
+	collection metrics.Collection,
+	convertFn func(*firestore.DocumentSnapshot) (runtime.Object, error),
+	listFn func([]*firestore.DocumentSnapshot) (runtime.Object, error),
+) *cache.ListWatch {
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, _ metav1.ListOptions) (runtime.Object, error) {
+			start := time.Now()
+			snaps, err := ref.Documents(ctx).GetAll()
+			metrics.ObserveFirestore(metrics.DatabaseSpecs, metrics.OperationList, start, err)
+			if err != nil {
+				return nil, err
+			}
+			return listFn(snaps)
+		},
+		WatchFuncWithContext: func(ctx context.Context, _ metav1.ListOptions) (watch.Interface, error) {
+			open := func(ctx context.Context) snapshotIterator {
+				return ref.Snapshots(ctx)
+			}
+			return newFirestoreWatcher(ctx, collection, open, convertFn), nil
+		},
+	}
 }
 
 func (k *kubeApplierInformers) ApplyDesires() (cache.SharedIndexInformer, listers.ApplyDesireLister) {

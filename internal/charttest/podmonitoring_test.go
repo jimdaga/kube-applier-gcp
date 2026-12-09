@@ -134,7 +134,7 @@ func TestKeepFilterPinned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read podmonitoring.yaml: %v", err)
 	}
-	const construct = `regex: '^(?:({{ join "|" .Values.podMonitoring.keepPrefixes }}).*)$'`
+	const construct = `regex: {{ printf "^(?:(%s).*)$" (join "|" .Values.podMonitoring.keepPrefixes) | replace "'" "''" | printf "'%s'" }}`
 	if !strings.Contains(string(tmpl), construct) {
 		t.Errorf("template does not contain the pinned join construct %s", construct)
 	}
@@ -317,6 +317,25 @@ func TestPodMonitoringRejectsBadValues(t *testing.T) {
 			name: "non_prefix_entry",
 			args: []string{"--set-json", `podMonitoring.keepPrefixes=["kube_applier_.*"]`},
 			want: "is not a metric-name prefix",
+		},
+		// range and join both accept a map: range yields only the values, so
+		// without a list-kind check the keys reach the regex unvalidated.
+		// The negative control is single_prefix in TestPodMonitoringRender,
+		// where a list-shaped override of the same prefix renders fine.
+		{
+			name: "map_allowlist",
+			args: []string{"--set-json", `podMonitoring.keepPrefixes={"a]|.*|x[":"kube_applier_"}`},
+			want: "must be a list",
+		},
+		{
+			name: "map_scalar_breakout",
+			args: []string{"--set-json", `podMonitoring.keepPrefixes={"x'\n---\nkind: ConfigMap\n#":"kube_applier_"}`},
+			want: "must be a list",
+		},
+		{
+			name: "string_allowlist",
+			args: []string{"--set", "podMonitoring.keepPrefixes=kube_applier_"},
+			want: "must be a list",
 		},
 		{
 			name: "empty_interval",

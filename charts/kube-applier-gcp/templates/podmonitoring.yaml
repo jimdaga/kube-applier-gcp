@@ -3,8 +3,13 @@
 Guards sit inside the gate so a disabled chart never evaluates them. An empty
 allowlist would render () and silently keep nothing; an entry that is not a
 plain metric-name prefix could widen the filter with regex syntax and route
-arbitrary families into Cloud Monitoring.
+arbitrary families into Cloud Monitoring. The list-kind check comes first
+because range and join also accept a map: range yields only its values, so the
+guard would never see the keys that join then puts into the regex.
 */ -}}
+{{- if not (kindIs "slice" .Values.podMonitoring.keepPrefixes) }}
+{{- fail "podMonitoring.keepPrefixes must be a list of metric-name prefixes" }}
+{{- end }}
 {{- if not .Values.podMonitoring.keepPrefixes }}
 {{- fail "podMonitoring.keepPrefixes must not be empty" }}
 {{- end }}
@@ -34,5 +39,5 @@ spec:
         # no real series name would match and collection would ingest nothing.
         - action: keep
           sourceLabels: [__name__]
-          regex: '^(?:({{ join "|" .Values.podMonitoring.keepPrefixes }}).*)$'
+          regex: {{ printf "^(?:(%s).*)$" (join "|" .Values.podMonitoring.keepPrefixes) | replace "'" "''" | printf "'%s'" }}
 {{- end }}
